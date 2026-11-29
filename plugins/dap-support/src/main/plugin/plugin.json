@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "id": "org.cosmicide.plugins.dap",
+  "name": "Visual Debugger (DAP)",
+  "version": "1.0.0",
+  "entryClass": "org.cosmicide.plugins.dap.DapPlugin",
+  "description": "Debug Adapter Protocol (DAP) visual debugger with editor gutter breakpoints, execution line highlighting, inline variables, call stack, watches, and REPL.",
+  "detailedDescription": "## Visual Debugger (DAP)\n\nFull-featured **Debug Adapter Protocol (DAP)** visual debugger deeply integrated with the Cosmic IDE editor.\n\n### Features\n\n- **Editor Gutter Breakpoints**: Tap any line number in the editor gutter to toggle breakpoints, or set conditional/hit-count/logpoint breakpoints\n- **Visual Execution Highlighting**: Automatically navigates to and highlights the paused source line with inline variable value annotations right in the code editor\n- **Floating Stepping Toolbar & Bottom Debugger Tool Window**: Continue, Pause, Step Over, Step Into, Step Out, Restart, and Terminate directly from the editor\n- **Threads & Call Stack Inspector**: Switch active threads and stack frames to inspect caller scopes across source files\n- **Variables, Scopes & Watch Expressions**: Expandable structured variable trees (Locals, Arguments, Globals, Registers) and live watch expressions\n- **Interactive Debug Console / REPL**: Evaluate expressions in the active stack frame context and view adapter/debuggee stdout & stderr\n- **Multi-Language Adapter Presets & `.cosmic/launch.json`**: Built-in support for Python (`debugpy`), C/C++/Rust/Zig (`lldb-dap` / `gdb -i=dap`), Go (`dlv dap`), Java JDWP/JDB bridge, Node/Bun/JS, and custom stdio or TCP socket DAP adapters\n\n### Setup\n\nRun **Install Debug Adapters (GDB, LLDB, debugpy, Delve)** to install common DAP adapters in the Cosmic IDE environment.",
+  "author": "Cosmic IDE",
+  "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/dap-support",
+  "classPath": [
+    "plugin.apk"
+  ],
+  "compatibility": {
+    "pluginApi": {
+      "minInclusive": "1.1.0",
+      "maxExclusive": "2.0.0"
+    },
+    "ideApi": {
+      "minInclusive": "1.1.0",
+      "maxExclusive": "2.0.0"
+    }
+  },
+  "capabilities": [
+    "editor.debugger",
+    "editor.events",
+    "editor.action",
+    "ui.toolWindow",
+    "ui.overlay",
+    "ui.screen",
+    "ui.settings",
+    "ui.statusBar",
+    "ui.notifications",
+    "commands.register",
+    "workspace.read",
+    "process.execute"
+  ]
+}

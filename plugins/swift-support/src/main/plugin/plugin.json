@@ -1,19 +1,42 @@
 {
+  "schemaVersion": 1,
   "id": "org.cosmicide.plugins.swift",
-  "name": "Swift Support",
+  "name": "Swift Language & SPM (SourceKit)",
   "version": "1.0.0",
   "entryClass": "org.cosmicide.plugins.swift.SwiftPlugin",
-  "description": "Swift code intelligence via sourcekit-lsp, Swift Package Manager workflows, and toolchain installation.",
+  "description": "Swift code intelligence powered by sourcekit-lsp with Swift Package Manager integration and toolchain management.",
   "detailedDescription": "## Swift development\n\nBuild and maintain Swift packages with sourcekit-lsp code intelligence, swiftly toolchain management, and integrated Swift Package Manager workflows.\n\n### Features\n\n- Completion, diagnostics, navigation, and refactoring from **sourcekit-lsp**\n- Automatic detection of projects containing `Package.swift`\n- Executable and library package project templates\n- Swift actions for building, running, testing, package updates, and cleaning\n\n### Setup\n\nAfter installation, run **Install Swift toolchain** once to install required system packages (including `libxml2-legacy` and `libncurses`) and configure Swift via Swiftly. Existing Swift packages are recognized when you open their project directory.",
   "author": "Cosmic IDE",
   "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/swift-support",
   "classPath": [
     "plugin.apk"
   ],
+  "compatibility": {
+    "pluginApi": {
+      "minInclusive": "1.1.0",
+      "maxExclusive": "2.0.0"
+    },
+    "ideApi": {
+      "minInclusive": "1.1.0",
+      "maxExclusive": "2.0.0"
+    }
+  },
   "capabilities": [
-    "language-server",
-    "project-type",
-    "project-creation",
-    "project-commands"
+    "editor.lsp",
+    "editor.language",
+    "editor.formatter",
+    "editor.debugger",
+    "project.type",
+    "project.create",
+    "project.actions",
+    "project.commands",
+    "project.tasks",
+    "project.run",
+    "commands.register",
+    "process.execute",
+    "terminal.open",
+    "ui.settings",
+    "ui.statusBar",
+    "ui.notifications"
   ]
 }

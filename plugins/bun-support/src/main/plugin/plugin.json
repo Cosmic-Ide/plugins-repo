@@ -1,18 +1,39 @@
 {
+  "schemaVersion": 1,
   "id": "org.cosmicide.plugins.bun",
-  "name": "Bun Project Support",
+  "name": "Bun Runtime & Package Manager",
   "version": "1.0.0",
   "entryClass": "org.cosmicide.plugins.bun.BunPlugin",
-  "description": "Bun project support with scaffolding, dependency management, scripts, and test workflows.",
+  "description": "Ultra-fast Bun runtime integration with project scaffolding, dependency installation, npm script runner, and testing.",
   "detailedDescription": "## Bun Project Support\n\nProject lifecycle management using **Bun** for ultra-fast package management, scaffolding, and script execution.\n\n### Features\n\n- Bun project recognition (`package.json`, `bun.lock`, `bun.lockb`, `tsconfig.json`, `jsconfig.json`)\n- Project scaffolding via `bun create` (Vite, Next.js, React, Vue, Svelte, or custom commands)\n- Integrated Bun commands (`bun install`, `bun dev`, `bun run build`, `bun start`, `bun test`)\n\n### Setup\n\nRun **Install Bun** to install the runtime via the official install script and upgrade to canary.",
   "author": "Cosmic IDE",
   "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/bun-support",
   "classPath": [
     "plugin.apk"
   ],
+  "compatibility": {
+    "pluginApi": {
+      "minInclusive": "1.1.0",
+      "maxExclusive": "2.0.0"
+    },
+    "ideApi": {
+      "minInclusive": "1.1.0",
+      "maxExclusive": "2.0.0"
+    }
+  },
   "capabilities": [
-    "project-type",
-    "project-creation",
-    "project-commands"
+    "editor.action",
+    "project.type",
+    "project.create",
+    "project.actions",
+    "project.commands",
+    "project.tasks",
+    "project.run",
+    "commands.register",
+    "process.execute",
+    "terminal.open",
+    "ui.settings",
+    "ui.statusBar",
+    "ui.notifications"
   ]
 }

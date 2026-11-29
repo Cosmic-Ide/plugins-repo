@@ -1,19 +1,44 @@
 {
+  "schemaVersion": 1,
   "id": "org.cosmicide.plugins.rust",
-  "name": "Rust Support",
+  "name": "Rust Language Intelligence (rust-analyzer)",
   "version": "1.0.0",
   "entryClass": "org.cosmicide.plugins.rust.RustPlugin",
-  "description": "Rust language support with rust-analyzer, Cargo project creation, and build workflows.",
+  "description": "High-precision Rust development powered by rust-analyzer with Cargo package management, build actions, and macro expansion.",
   "detailedDescription": "## Rust development\n\nBuild and maintain Cargo projects with rust-analyzer code intelligence and integrated Cargo workflows.\n\n### Features\n\n- Completion, diagnostics, navigation, refactoring, and inline assistance from **rust-analyzer**\n- Automatic detection of projects containing `Cargo.toml`\n- Binary and library project templates\n- Cargo actions for fetching dependencies, checking, building, running, and testing\n\n### Setup\n\nAfter installation, run **Install Rust toolchain** once. Existing Cargo projects are recognized when you open their project directory.",
   "author": "Cosmic IDE",
   "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/rust-support",
   "classPath": [
     "plugin.apk"
   ],
+  "compatibility": {
+    "pluginApi": {
+      "minInclusive": "1.1.0",
+      "maxExclusive": "2.0.0"
+    },
+    "ideApi": {
+      "minInclusive": "1.1.0",
+      "maxExclusive": "2.0.0"
+    }
+  },
   "capabilities": [
-    "language-server",
-    "project-type",
-    "project-creation",
-    "project-commands"
+    "editor.lsp",
+    "editor.language",
+    "editor.formatter",
+    "editor.intelligence",
+    "editor.action",
+    "editor.debugger",
+    "project.type",
+    "project.create",
+    "project.actions",
+    "project.commands",
+    "project.tasks",
+    "project.run",
+    "commands.register",
+    "terminal.open",
+    "ui.settings",
+    "ui.statusBar",
+    "ui.notifications",
+    "process.execute"
   ]
 }

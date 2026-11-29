@@ -49,7 +49,11 @@ android {
 
 dependencies {
     compileOnly("org.invokevirtual.cosmicide:ide-api:3.0.1-SNAPSHOT")
+    compileOnly(files("../../../Cosmic-IDE/core/editor/build/outputs/aar/editor-debug.aar"))
     compileOnly(kotlin("stdlib"))
+    testImplementation("org.invokevirtual.cosmicide:ide-api:3.0.1-SNAPSHOT")
+    testImplementation(files("../../../Cosmic-IDE/core/editor/build/outputs/aar/editor-debug.aar"))
+    testImplementation("junit:junit:4.13.2")
 }
 
 configurations.named("implementation") {

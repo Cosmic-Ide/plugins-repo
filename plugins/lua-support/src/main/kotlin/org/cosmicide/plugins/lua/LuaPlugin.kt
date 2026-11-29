@@ -1,24 +1,47 @@
 package org.cosmicide.plugins.lua
 
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.runBlocking
+import org.cosmicide.command.IdeCommand
+import org.cosmicide.command.registerCommands
+import org.cosmicide.editor.EditorAction
+import org.cosmicide.editor.EditorActionPlacement
+import org.cosmicide.editor.EditorActionProvider
 import org.cosmicide.editor.EditorExtensionPoints
+import org.cosmicide.editor.EditorFormatterProvider
+import org.cosmicide.editor.EditorFormatterRequest
+import org.cosmicide.editor.EditorFormatterResult
 import org.cosmicide.editor.LspServerConnection
 import org.cosmicide.editor.LspServerDefinition
 import org.cosmicide.editor.LspServerProvider
 import org.cosmicide.editor.LspServerRequest
+import org.cosmicide.editor.TreeSitterGrammarProvider
 import org.cosmicide.plugin.api.CosmicPlugin
+import org.cosmicide.plugin.api.ExtensionPoint
 import org.cosmicide.plugin.api.PluginContext
 import org.cosmicide.plugin.api.PluginLogger
 import org.cosmicide.plugin.api.PluginSetupAction
+import org.cosmicide.plugin.api.PluginStorage
+import org.cosmicide.plugin.api.events
+import org.cosmicide.plugin.api.launch
 import org.cosmicide.plugin.api.plugin
 import org.cosmicide.plugin.api.register
+import org.cosmicide.plugin.api.settings
+import org.cosmicide.plugin.api.storage
+import org.cosmicide.project.CommandExecutionService
 import org.cosmicide.project.CommandRequest
 import org.cosmicide.project.IdeServices
+import org.cosmicide.project.OperationMessageKind
 import org.cosmicide.project.OperationReporter
 import org.cosmicide.project.OperationUpdate
 import org.cosmicide.project.PluginFormField
 import org.cosmicide.project.PluginFormFieldType
 import org.cosmicide.project.PluginFormOption
 import org.cosmicide.project.Project
+import org.cosmicide.project.ProjectAction
+import org.cosmicide.project.ProjectActionProvider
+import org.cosmicide.project.ProjectActionRequest
+import org.cosmicide.project.ProjectActionResult
 import org.cosmicide.project.ProjectCommand
 import org.cosmicide.project.ProjectCommandKind
 import org.cosmicide.project.ProjectCommandProvider
@@ -26,8 +49,19 @@ import org.cosmicide.project.ProjectCreationProvider
 import org.cosmicide.project.ProjectCreationRequest
 import org.cosmicide.project.ProjectCreationResult
 import org.cosmicide.project.ProjectExtensionPoints
+import org.cosmicide.project.ProjectTask
+import org.cosmicide.project.ProjectTaskProvider
 import org.cosmicide.project.ProjectTypeProvider
+import org.cosmicide.project.RunConfiguration
+import org.cosmicide.project.RunConfigurationProvider
 import org.cosmicide.project.ToolProcessService
+import org.cosmicide.ui.NotificationSeverity
+import org.cosmicide.ui.PluginSettingSpec
+import org.cosmicide.ui.QuickPickItem
+import org.cosmicide.ui.StatusBarAlignment
+import org.cosmicide.ui.StatusBarItem
+import org.cosmicide.ui.registerSettingsSchema
+import org.cosmicide.ui.registerStatusBarItem
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
@@ -45,12 +79,43 @@ class LuaPlugin : CosmicPlugin by plugin(
 ) {
     override fun activate(context: PluginContext) {
         val processService = context.services.require(IdeServices.TOOL_PROCESS)
+        val commandService = context.services.require(IdeServices.COMMAND_EXECUTION)
 
         context.register(
-            point = EditorExtensionPoints.LSP_SERVER_PROVIDER,
-            extension = LuaLanguageServerProvider(processService, context.logger),
+            point = EditorExtensionPoints.TREE_SITTER_PROVIDER,
+            extension = LuaTreeSitterGrammarProvider,
             priority = 350
         )
+        context.register(
+            point = EditorExtensionPoints.LSP_SERVER_PROVIDER,
+            extension = LuaLanguageServerProvider(processService, context, context.logger),
+            priority = 350
+        )
+        context.register(
+            point = EditorExtensionPoints.FORMATTER_PROVIDER,
+            extension = StyLuaFormatterProvider(commandService, context),
+            priority = 300
+        )
+        context.register(
+            point = EditorExtensionPoints.EDITOR_ACTION_PROVIDER,
+            extension = LuaEditorActionProvider(context),
+            priority = 350
+        )
+        val luaDapDescriptor = mapOf<String, Any?>(
+            "id" to "org.cosmicide.plugins.lua.dap",
+            "displayName" to "Lua Debugger (local-lua-debugger-vscode)",
+            "adapterType" to "lua-local",
+            "priority" to 350,
+            "command" to "local-lua-dbg",
+            "fileExtensions" to setOf("lua"),
+            "defaultProgram" to "\${file}"
+        )
+        context.register(
+            point = ExtensionPoint("org.cosmicide.dap.adapterProvider", Map::class.java),
+            extension = luaDapDescriptor,
+            priority = 350
+        )
+        context.events.emit("dap.adapter.register", luaDapDescriptor)
         context.register(
             point = ProjectExtensionPoints.TYPE_PROVIDER,
             extension = LuaProjectTypeProvider,
@@ -66,13 +131,288 @@ class LuaPlugin : CosmicPlugin by plugin(
             extension = LuaProjectCommandProvider,
             priority = 350
         )
+        context.register(
+            point = ProjectExtensionPoints.TASK_PROVIDER,
+            extension = LuaProjectTaskProvider,
+            priority = 350
+        )
+        context.register(
+            point = ProjectExtensionPoints.ACTION_PROVIDER,
+            extension = LuaProjectActionProvider(commandService),
+            priority = 350
+        )
+        context.register(
+            point = ProjectExtensionPoints.RUN_CONFIGURATION_PROVIDER,
+            extension = LuaRunConfigurationProvider,
+            priority = 350
+        )
+        context.registerSettingsSchema(
+            id = "org.cosmicide.plugins.lua.settings",
+            label = "Lua & LuaLS",
+            description = "Configure LuaLS runtime version, hints, and StyLua formatting"
+        ) {
+            section("LuaLS") {
+                add(
+                    PluginSettingSpec.Choice(
+                        key = "luaVersion",
+                        title = "Lua runtime version",
+                        summary = "Target Lua version reported to LuaLS",
+                        defaultValue = "Lua 5.4",
+                        options = listOf(
+                            PluginSettingSpec.ChoiceOption("Lua 5.4", "Lua 5.4"),
+                            PluginSettingSpec.ChoiceOption("Lua 5.3", "Lua 5.3"),
+                            PluginSettingSpec.ChoiceOption("LuaJIT", "LuaJIT")
+                        )
+                    )
+                )
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "enableInlayHints",
+                        title = "Enable LuaLS inlay hints",
+                        summary = "Display inline parameter and type hints",
+                        defaultValue = true
+                    )
+                )
+            }
+            section("StyLua") {
+                add(
+                    PluginSettingSpec.IntSlider(
+                        key = "styluaIndentWidth",
+                        title = "StyLua indent width",
+                        summary = "Spaces per indentation level for StyLua",
+                        defaultValue = 4,
+                        minValue = 2,
+                        maxValue = 8
+                    )
+                )
+            }
+        }
+        context.registerStatusBarItem(
+            id = "org.cosmicide.plugins.lua.statusBar",
+            displayName = "Lua Status"
+        ) { statusContext ->
+            val project = statusContext.project
+            val isLua = LuaProjectTypeProvider.supports(project.root) ||
+                    statusContext.activeFile?.extension.equals("lua", ignoreCase = true)
+            if (!isLua) return@registerStatusBarItem kotlinx.coroutines.flow.flowOf(null)
+            context.settings.observeString("luaVersion", "Lua 5.4").map { version ->
+                StatusBarItem(
+                    id = "lua.status",
+                    text = version,
+                    icon = "code",
+                    tooltip = "Click to run Lua tools",
+                    alignment = StatusBarAlignment.END,
+                    priority = 150,
+                    onClick = {
+                        context.launch {
+                            val ui =
+                                context.services.get(IdeServices.USER_INTERACTION) ?: return@launch
+                            val picked = ui.showQuickPick(
+                                title = "Lua Tools ($version)",
+                                items = listOf(
+                                    QuickPickItem(
+                                        "repl",
+                                        "Open Lua REPL",
+                                        "Interactive lua -i session"
+                                    ),
+                                    QuickPickItem("stylua", "Format with StyLua", "Run stylua ."),
+                                    QuickPickItem(
+                                        "luacheck",
+                                        "Lint with Luacheck",
+                                        "Run luacheck ."
+                                    ),
+                                    QuickPickItem(
+                                        "luac",
+                                        "Check syntax",
+                                        "Verify syntax with luac -p"
+                                    )
+                                ),
+                                placeholder = "Select a Lua action…"
+                            ) ?: return@launch
+                            val cmd = when (picked.id) {
+                                "repl" -> "lua -i"
+                                "stylua" -> "stylua ."
+                                "luacheck" -> "luacheck ."
+                                "luac" -> "find . -type f -name '*.lua' -exec luac -p {} +"
+                                else -> return@launch
+                            }
+                            context.services.get(IdeServices.TERMINAL)?.openTerminal(
+                                title = picked.label,
+                                workingDirectory = project.root,
+                                command = "sh",
+                                arguments = listOf("-c", cmd)
+                            )
+                        }
+                    }
+                )
+            }
+        }
+        context.registerCommands(
+            id = "org.cosmicide.plugins.lua.ideCommands",
+            displayName = "Lua commands",
+            description = "Command Palette actions for Lua tools and project workflows"
+        ) {
+            listOf(
+                IdeCommand(
+                    id = "org.cosmicide.plugins.lua.cmd.installToolchain",
+                    title = "Lua: Install tools",
+                    category = "Lua",
+                    description = "Install Lua, LuaLS, StyLua, LuaRocks, and Luacheck"
+                ) { cmdContext ->
+                    val workingDir = cmdContext.project?.root
+                        ?: context.services.get(IdeServices.WORKSPACE)?.activeProject?.value?.root
+                        ?: context.services.get(PluginStorage.KEY)?.dataDir
+                        ?: File(".")
+                    val terminal = context.services.get(IdeServices.TERMINAL)
+                    val ui = context.services.get(IdeServices.USER_INTERACTION)
+                    if (terminal?.openTerminal(
+                            "Install Lua Tools",
+                            workingDir,
+                            "sh",
+                            listOf("-c", LUA_INSTALL_COMMAND)
+                        ) == true
+                    ) {
+                        ui?.notify("Installing Lua tools…", NotificationSeverity.INFO)
+                    } else {
+                        ui?.notify("Terminal service unavailable", NotificationSeverity.WARNING)
+                    }
+                },
+                IdeCommand(
+                    id = "org.cosmicide.plugins.lua.cmd.run",
+                    title = "Lua: Run entry file",
+                    category = "Lua",
+                    description = "Run the project entry file (main.lua or init.lua)",
+                    isEnabled = { cmdContext ->
+                        val project = cmdContext.project
+                        project != null && LuaProjectTypeProvider.supports(project.root) && findLuaEntryFile(
+                            project.root
+                        ) != null
+                    }
+                ) { cmdContext ->
+                    val project = cmdContext.project ?: return@IdeCommand
+                    val entryFile = findLuaEntryFile(project.root) ?: return@IdeCommand
+                    val terminal = context.services.get(IdeServices.TERMINAL)
+                    val ui = context.services.get(IdeServices.USER_INTERACTION)
+                    if (terminal?.openTerminal(
+                            "Run $entryFile",
+                            project.root,
+                            "lua",
+                            listOf(entryFile)
+                        ) != true
+                    ) {
+                        ui?.notify("Terminal service unavailable", NotificationSeverity.WARNING)
+                    }
+                },
+                luaDirectCommand(
+                    context,
+                    "repl",
+                    "Lua: Open REPL",
+                    "Open an interactive Lua session",
+                    "lua",
+                    listOf("-i")
+                ),
+                IdeCommand(
+                    id = "org.cosmicide.plugins.lua.cmd.check",
+                    title = "Lua: Check syntax",
+                    category = "Lua",
+                    description = "Check every Lua source file for syntax errors",
+                    isEnabled = { cmdContext ->
+                        val project = cmdContext.project
+                        project != null && LuaProjectTypeProvider.supports(project.root)
+                    }
+                ) { cmdContext ->
+                    val project = cmdContext.project ?: return@IdeCommand
+                    val terminal = context.services.get(IdeServices.TERMINAL)
+                    val ui = context.services.get(IdeServices.USER_INTERACTION)
+                    if (terminal?.openTerminal(
+                            "Lua Syntax Check",
+                            project.root,
+                            "sh",
+                            listOf("-c", "find . -type f -name '*.lua' -exec luac -p {} +")
+                        ) != true
+                    ) {
+                        ui?.notify("Terminal service unavailable", NotificationSeverity.WARNING)
+                    }
+                },
+                luaDirectCommand(
+                    context,
+                    "format",
+                    "Lua: Format project (StyLua)",
+                    "Format all Lua files with StyLua",
+                    "stylua",
+                    listOf(".")
+                ),
+                luaDirectCommand(
+                    context,
+                    "lint",
+                    "Lua: Lint project (Luacheck)",
+                    "Analyze Lua sources with Luacheck",
+                    "luacheck",
+                    listOf(".")
+                )
+            )
+        }
 
-        context.logger.info("Lua language, project, and LuaLS support registered")
+        context.logger.info("Lua language, project, LuaLS, and DAP debugger support registered")
+    }
+}
+
+private fun findLuaEntryFile(root: File): String? = when {
+    root.resolve("main.lua").isFile -> "main.lua"
+    root.resolve("init.lua").isFile -> "init.lua"
+    else -> null
+}
+
+private fun luaDirectCommand(
+    context: PluginContext,
+    key: String,
+    title: String,
+    description: String,
+    executable: String,
+    args: List<String>
+): IdeCommand = IdeCommand(
+    id = "org.cosmicide.plugins.lua.cmd.$key",
+    title = title,
+    category = "Lua",
+    description = description,
+    isEnabled = { cmdContext ->
+        val project = cmdContext.project
+        project != null && LuaProjectTypeProvider.supports(project.root)
+    }
+) { cmdContext ->
+    val project = cmdContext.project ?: return@IdeCommand
+    val terminal = context.services.get(IdeServices.TERMINAL)
+    val ui = context.services.get(IdeServices.USER_INTERACTION)
+    if (terminal?.openTerminal(title, project.root, executable, args) != true) {
+        ui?.notify("Terminal service unavailable", NotificationSeverity.WARNING)
+    }
+}
+
+private object LuaRunConfigurationProvider : RunConfigurationProvider {
+    override val id = "org.cosmicide.plugins.lua.runConfigurations"
+    override val displayName = "Lua run configurations"
+    override val description = "Run configurations for Lua entry files"
+
+    override fun supports(project: Project): Boolean = LuaProjectTypeProvider.supports(project.root)
+
+    override suspend fun configurations(project: Project): List<RunConfiguration> {
+        val entryFile = findLuaEntryFile(project.root) ?: return emptyList()
+        return listOf(
+            RunConfiguration(
+                id = "org.cosmicide.plugins.lua.run.entry",
+                name = "Run $entryFile",
+                command = "lua $entryFile",
+                workingDirectory = project.root,
+                description = "Run the Lua project entry file",
+                supportsDebug = true
+            )
+        )
     }
 }
 
 private class LuaLanguageServerProvider(
     private val processes: ToolProcessService,
+    private val context: PluginContext,
     private val logger: PluginLogger
 ) : LspServerProvider {
     override val id = "org.cosmicide.plugins.lua.luals"
@@ -85,6 +425,7 @@ private class LuaLanguageServerProvider(
     }
 
     override fun createDefinition(request: LspServerRequest): LspServerDefinition {
+        val version = context.settings.getString("luaVersion", "Lua 5.4")
         return LspServerDefinition(
             id = id,
             fileExtensions = setOf("lua"),
@@ -92,11 +433,199 @@ private class LuaLanguageServerProvider(
             connectionFactory = {
                 LuaLanguageServerConnection(processes, it, logger)
             },
-            textMateGrammarLink = LUA_TEXTMATE_GRAMMAR,
-            enableInlayHints = true,
+            treeSitterHighlightQuery = LuaTreeSitterGrammarProvider.highlightQuery,
+            initializationOptions = mapOf(
+                "Lua" to mapOf(
+                    "runtime" to mapOf("version" to version),
+                    "hint" to mapOf(
+                        "enable" to context.settings.getBoolean(
+                            "enableInlayHints",
+                            true
+                        )
+                    )
+                )
+            ),
+            enableInlayHints = context.settings.getBoolean("enableInlayHints", true),
             enableSignatureHelp = true,
             initializationTimeoutMillis = 120_000
         )
+    }
+}
+
+private class StyLuaFormatterProvider(
+    private val commands: CommandExecutionService,
+    private val context: PluginContext
+) : EditorFormatterProvider {
+    override val id = "org.cosmicide.plugins.lua.formatter"
+    override val displayName = "StyLua"
+    override val priority = 300
+
+    override fun supports(request: EditorFormatterRequest): Boolean =
+        request.file.extension.equals("lua", ignoreCase = true)
+
+    override fun format(request: EditorFormatterRequest): EditorFormatterResult = runBlocking {
+        formatAsync(request)
+    }
+
+    override suspend fun formatAsync(request: EditorFormatterRequest): EditorFormatterResult {
+        val workDir = request.project?.root ?: request.file.parentFile ?: File("/")
+        if (!commands.isCommandAvailable(
+                "stylua",
+                workDir
+            )
+        ) return EditorFormatterResult(request.text)
+        val indentWidth = context.settings.getInt("styluaIndentWidth", 4)
+        val tempFile = context.storage.resolveCache("stylua-${System.nanoTime()}.lua")
+        return try {
+            tempFile.parentFile?.mkdirs()
+            tempFile.writeText(request.text)
+            val res = commands.execute(
+                CommandRequest(
+                    command = "stylua",
+                    arguments = listOf(
+                        "--indent-type",
+                        "Spaces",
+                        "--indent-width",
+                        indentWidth.toString(),
+                        tempFile.absolutePath
+                    ),
+                    workingDirectory = workDir
+                )
+            )
+            if (res.successful) EditorFormatterResult(tempFile.readText()) else EditorFormatterResult(
+                request.text
+            )
+        } finally {
+            runCatching { tempFile.delete() }
+        }
+    }
+}
+
+private class LuaEditorActionProvider(
+    private val context: PluginContext
+) : EditorActionProvider {
+    override val id = "org.cosmicide.plugins.lua.editorActions"
+    override val displayName = "Lua File Actions"
+
+    override fun actions(project: Project, file: File?): List<EditorAction> {
+        if (file == null || !file.extension.equals("lua", ignoreCase = true)) return emptyList()
+        val rel = file.relativeToOrNull(project.root)?.path ?: file.name
+        return listOf(
+            EditorAction(
+                id = "$id.runFile",
+                label = "Run ${file.name}",
+                description = "Execute ${file.name} with lua",
+                placement = EditorActionPlacement.RUN_MENU
+            ) { ctx ->
+                context.services.get(IdeServices.TERMINAL)?.openTerminal(
+                    title = "lua ${file.name}",
+                    workingDirectory = ctx.project.root,
+                    command = "lua",
+                    arguments = listOf(rel)
+                )
+            }
+        )
+    }
+}
+
+private object LuaProjectTaskProvider : ProjectTaskProvider {
+    override val id = "org.cosmicide.plugins.lua.tasks"
+    override val displayName = "Lua Tasks"
+
+    override fun supports(project: Project): Boolean = LuaProjectTypeProvider.supports(project.root)
+
+    override suspend fun tasks(project: Project): List<ProjectTask> = buildList {
+        findLuaEntryFile(project.root)?.let { entry ->
+            add(ProjectTask("$id.run", "lua $entry", "lua $entry", "Run Lua entry file", "Run"))
+        }
+        add(ProjectTask("$id.repl", "lua -i", "lua -i", "Open interactive Lua REPL", "Tools"))
+        add(
+            ProjectTask(
+                "$id.check",
+                "luac -p",
+                "find . -type f -name '*.lua' -exec luac -p {} +",
+                "Check Lua syntax",
+                "Verification"
+            )
+        )
+        add(
+            ProjectTask(
+                "$id.stylua",
+                "stylua .",
+                "stylua .",
+                "Format Lua files with StyLua",
+                "Formatting"
+            )
+        )
+        add(
+            ProjectTask(
+                "$id.luacheck",
+                "luacheck .",
+                "luacheck .",
+                "Lint Lua files with Luacheck",
+                "Verification"
+            )
+        )
+        add(
+            ProjectTask(
+                "$id.rocks",
+                "luarocks list",
+                "luarocks list",
+                "List installed LuaRocks",
+                "Dependencies"
+            )
+        )
+    }
+}
+
+private class LuaProjectActionProvider(
+    private val commands: CommandExecutionService
+) : ProjectActionProvider {
+    override val id = "org.cosmicide.plugins.lua.actions"
+    override val displayName = "Lua Actions"
+
+    override fun actions(project: Project): List<ProjectAction> {
+        if (!LuaProjectTypeProvider.supports(project.root)) return emptyList()
+        return listOf(
+            ProjectAction("check", "Lua: Check syntax", "Verify all .lua files with luac -p"),
+            ProjectAction("lint", "Lua: Lint with Luacheck", "Run luacheck .")
+        )
+    }
+
+    override suspend fun execute(
+        request: ProjectActionRequest,
+        reporter: OperationReporter
+    ): ProjectActionResult {
+        val cmd = when (request.actionId) {
+            "check" -> "find . -type f -name '*.lua' -exec luac -p {} +"
+            "lint" -> "luacheck ."
+            else -> error("Unsupported Lua action: ${request.actionId}")
+        }
+        val res = commands.execute(
+            CommandRequest(
+                "sh",
+                listOf("-c", cmd),
+                request.project.root
+            )
+        ) { chunk ->
+            reporter.report(OperationUpdate(chunk, kind = OperationMessageKind.OUTPUT))
+        }
+        check(res.successful) { "Lua ${request.actionId} failed (${res.exitCode})" }
+        return ProjectActionResult("Lua ${request.actionId} passed")
+    }
+}
+
+private object LuaTreeSitterGrammarProvider : TreeSitterGrammarProvider {
+    override val id = "org.cosmicide.plugins.lua.treesitter"
+    override val displayName = "Lua Tree-sitter highlighting"
+    override val languageId = "lua"
+    override val fileExtensions = listOf("lua")
+    override val highlightQuery: String by lazy {
+        LuaPlugin::class.java.classLoader?.getResourceAsStream("tree-sitter/highlights.scm")
+            ?.bufferedReader()?.use { it.readText() }
+            ?: LuaPlugin::class.java.getResourceAsStream("/tree-sitter/highlights.scm")
+                ?.bufferedReader()?.use { it.readText() }
+            ?: error("Lua highlights.scm not found")
     }
 }
 
@@ -142,7 +671,25 @@ private class LuaLanguageServerConnection(
         runCatching { running.outputStream.close() }
         runCatching { running.inputStream.close() }
         runCatching { running.errorStream.close() }
-        if (running.isAlive) running.destroy()
+        if (running.isAlive) {
+            val exited = runCatching {
+                running.waitFor(
+                    3,
+                    java.util.concurrent.TimeUnit.SECONDS
+                )
+            }.getOrDefault(false)
+            if (!exited && running.isAlive) {
+                running.destroy()
+                if (runCatching {
+                        !running.waitFor(
+                            2,
+                            java.util.concurrent.TimeUnit.SECONDS
+                        )
+                    }.getOrDefault(true) && running.isAlive) {
+                    running.destroyForcibly()
+                }
+            }
+        }
     }
 
     private fun drainStderr(stderr: InputStream) {
@@ -381,10 +928,8 @@ private object LuaProjectCommandProvider : ProjectCommandProvider {
 
 private val LUA_INSTALL_COMMAND = """
     set -e
-    pacman -S --needed --noconfirm lua lua-language-server stylua luarocks luacheck
+    pacman -Sy --needed --noconfirm lua lua-language-server stylua luarocks luacheck
 """.trimIndent()
-private const val LUA_TEXTMATE_GRAMMAR =
-    "https://raw.githubusercontent.com/microsoft/vscode/main/extensions/lua/syntaxes/lua.tmLanguage.json"
 private val LUA_CONFIG_TEMPLATE = """
     {
       "runtime.version": "Lua 5.5",

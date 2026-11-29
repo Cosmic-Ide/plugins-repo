@@ -1,10 +1,24 @@
 package org.cosmicide.plugins.gradle
 
+import kotlinx.coroutines.flow.map
+import org.cosmicide.command.IdeCommand
+import org.cosmicide.command.registerCommands
+import org.cosmicide.core.editor.completion.CompletionItem
+import org.cosmicide.core.editor.completion.CompletionItemKind
+import org.cosmicide.core.editor.model.TextPosition
+import org.cosmicide.editor.CompletionProvider
+import org.cosmicide.editor.EditorDocumentContext
+import org.cosmicide.editor.EditorExtensionPoints
 import org.cosmicide.plugin.api.CosmicPlugin
 import org.cosmicide.plugin.api.PluginContext
 import org.cosmicide.plugin.api.PluginSetupAction
+import org.cosmicide.plugin.api.events
+import org.cosmicide.plugin.api.isPluginActive
+import org.cosmicide.plugin.api.launch
+import org.cosmicide.plugin.api.observe
 import org.cosmicide.plugin.api.plugin
 import org.cosmicide.plugin.api.register
+import org.cosmicide.plugin.api.settings
 import org.cosmicide.project.CommandExecutionService
 import org.cosmicide.project.CommandRequest
 import org.cosmicide.project.IdeServices
@@ -15,6 +29,10 @@ import org.cosmicide.project.PluginFormField
 import org.cosmicide.project.PluginFormFieldType
 import org.cosmicide.project.PluginFormOption
 import org.cosmicide.project.Project
+import org.cosmicide.project.ProjectAction
+import org.cosmicide.project.ProjectActionProvider
+import org.cosmicide.project.ProjectActionRequest
+import org.cosmicide.project.ProjectActionResult
 import org.cosmicide.project.ProjectCommand
 import org.cosmicide.project.ProjectCommandKind
 import org.cosmicide.project.ProjectCommandProvider
@@ -25,6 +43,17 @@ import org.cosmicide.project.ProjectExtensionPoints
 import org.cosmicide.project.ProjectTask
 import org.cosmicide.project.ProjectTaskProvider
 import org.cosmicide.project.ProjectTypeProvider
+import org.cosmicide.project.RunConfiguration
+import org.cosmicide.project.RunConfigurationProvider
+import org.cosmicide.ui.NotificationSeverity
+import org.cosmicide.ui.PluginSettingSpec
+import org.cosmicide.ui.QuickPickItem
+import org.cosmicide.ui.StatusBarAlignment
+import org.cosmicide.ui.StatusBarItem
+import org.cosmicide.ui.StatusBarTone
+import org.cosmicide.ui.registerSettingsSchema
+import org.cosmicide.ui.registerStatusBarItem
+import org.cosmicide.workspace.WorkspaceEvent
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
@@ -45,6 +74,10 @@ class GradlePlugin : CosmicPlugin by plugin(
         val commandService = context.services.require(IdeServices.COMMAND_EXECUTION)
         val gradleTaskProvider = GradleProjectTaskProvider(commandService)
         taskProvider = gradleTaskProvider
+        context.registerDisposable {
+            gradleTaskProvider.clearCache()
+            taskProvider = null
+        }
 
         context.register(
             point = ProjectExtensionPoints.TYPE_PROVIDER,
@@ -66,12 +99,369 @@ class GradlePlugin : CosmicPlugin by plugin(
             extension = gradleTaskProvider,
             priority = 350
         )
+        context.register(
+            point = ProjectExtensionPoints.RUN_CONFIGURATION_PROVIDER,
+            extension = GradleRunConfigurationProvider,
+            priority = 350
+        )
+        context.register(
+            point = ProjectExtensionPoints.ACTION_PROVIDER,
+            extension = GradleProjectActionProvider(commandService),
+            priority = 350
+        )
+        context.register(
+            point = EditorExtensionPoints.COMPLETION_PROVIDER,
+            extension = GradleCompletionProvider,
+            priority = 350
+        )
+        context.registerSettingsSchema(
+            id = "org.cosmicide.plugins.gradle.settings",
+            label = "Gradle",
+            description = "Configure Gradle build wrapper, offline mode, and execution flags"
+        ) {
+            section("Build Execution") {
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "preferWrapper",
+                        title = "Prefer Gradle Wrapper (./gradlew)",
+                        summary = "Use the project wrapper when available instead of system gradle",
+                        defaultValue = true
+                    )
+                )
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "offlineMode",
+                        title = "Offline mode (--offline)",
+                        summary = "Disable network dependency resolution during Gradle builds",
+                        defaultValue = false
+                    )
+                )
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "parallelBuilds",
+                        title = "Parallel execution (--parallel)",
+                        summary = "Build independent Gradle subprojects in parallel",
+                        defaultValue = true
+                    )
+                )
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "stacktrace",
+                        title = "Print stacktraces on failure (--stacktrace)",
+                        summary = "Include full exception traces when Gradle tasks fail",
+                        defaultValue = false
+                    )
+                )
+            }
+        }
+        context.registerStatusBarItem(
+            id = "org.cosmicide.plugins.gradle.statusBar",
+            displayName = "Gradle Status"
+        ) { statusContext ->
+            val project = statusContext.project
+            if (!GradleProjectTypeProvider.supports(project.root)) {
+                return@registerStatusBarItem kotlinx.coroutines.flow.flowOf(null)
+            }
+            context.settings.observeBoolean("offlineMode", false).map { offline ->
+                val hasWrapper = project.root.resolve("gradlew").isFile &&
+                        context.settings.getBoolean("preferWrapper", true)
+                val modeLabel = if (hasWrapper) "Wrapper" else "System"
+                val offlineSuffix = if (offline) " (Offline)" else ""
+                StatusBarItem(
+                    id = "gradle.status",
+                    text = "Gradle · $modeLabel$offlineSuffix",
+                    icon = "build",
+                    tooltip = "Click to run a Gradle lifecycle command",
+                    alignment = StatusBarAlignment.END,
+                    priority = 150,
+                    tone = if (offline) StatusBarTone.WARNING else StatusBarTone.NEUTRAL,
+                    onClick = {
+                        context.launch {
+                            val ui =
+                                context.services.get(IdeServices.USER_INTERACTION) ?: return@launch
+                            val picked = ui.showQuickPick(
+                                title = "Gradle Actions",
+                                items = listOf(
+                                    QuickPickItem(
+                                        "build",
+                                        "Gradle: Build",
+                                        "Compile, test, and assemble"
+                                    ),
+                                    QuickPickItem("test", "Gradle: Test", "Run project test suite"),
+                                    QuickPickItem("clean", "Gradle: Clean", "Remove build outputs"),
+                                    QuickPickItem(
+                                        "dependencies",
+                                        "Gradle: Dependencies",
+                                        "Inspect dependency tree"
+                                    ),
+                                    QuickPickItem(
+                                        "refresh",
+                                        "Gradle: Refresh Task Cache",
+                                        "Clear cached Gradle task list"
+                                    )
+                                ),
+                                placeholder = "Select a Gradle action…"
+                            ) ?: return@launch
+                            if (picked.id == "refresh") {
+                                gradleTaskProvider.clearCache()
+                                ui.notify("Cleared Gradle task cache", NotificationSeverity.INFO)
+                            } else {
+                                val flags = gradleConfiguredFlags(context)
+                                val baseCmd = gradleShellCommand(
+                                    project.root,
+                                    context.settings.getBoolean("preferWrapper", true)
+                                )
+                                val fullCmd = "$baseCmd ${picked.id}$flags"
+                                context.services.get(IdeServices.TERMINAL)?.openTerminal(
+                                    title = picked.label,
+                                    workingDirectory = project.root,
+                                    command = "sh",
+                                    arguments = listOf("-c", fullCmd)
+                                )
+                            }
+                        }
+                    }
+                )
+            }
+        }
+        context.launch {
+            context.events.observe<WorkspaceEvent.DocumentSaved>().collect { event ->
+                val name = event.file.name
+                if (name == "build.gradle" || name == "build.gradle.kts" ||
+                    name == "settings.gradle" || name == "settings.gradle.kts" ||
+                    name == "libs.versions.toml"
+                ) {
+                    gradleTaskProvider.clearCache()
+                }
+            }
+        }
+        context.registerCommands(
+            id = "org.cosmicide.plugins.gradle.ideCommands",
+            displayName = "Gradle Commands",
+            description = "Command Palette actions for Gradle projects"
+        ) { cmdContext ->
+            val project = cmdContext.project ?: return@registerCommands emptyList()
+            if (!GradleProjectTypeProvider.supports(project.root)) return@registerCommands emptyList()
+            val preferWrapper = context.settings.getBoolean("preferWrapper", true)
+            val flags = gradleConfiguredFlags(context)
+            val gradleCmd = gradleShellCommand(project.root, preferWrapper)
 
-        context.logger.info("Gradle project support registered")
+            fun gradleCommand(
+                id: String,
+                title: String,
+                description: String,
+                shellCommand: String
+            ) = IdeCommand(
+                id = id,
+                title = title,
+                category = "Gradle",
+                description = description,
+                isEnabled = { ctx -> ctx.project?.let { GradleProjectTypeProvider.supports(it.root) } == true },
+                execute = { ctx ->
+                    val activeProject = ctx.project ?: return@IdeCommand
+                    val terminal = context.services.get(IdeServices.TERMINAL)
+                    val ui = context.services.get(IdeServices.USER_INTERACTION)
+                    val opened = terminal?.openTerminal(
+                        title = title,
+                        workingDirectory = activeProject.root,
+                        command = "sh",
+                        arguments = listOf("-c", shellCommand)
+                    ) == true
+                    if (!opened) {
+                        ui?.notify(
+                            "Terminal service unavailable for $title",
+                            NotificationSeverity.WARNING
+                        )
+                    }
+                }
+            )
+
+            listOf(
+                gradleCommand(
+                    id = "org.cosmicide.plugins.gradle.cmd.sync",
+                    title = "Gradle: Sync Project",
+                    description = "Configure the Gradle build and refresh dependencies",
+                    shellCommand = "$gradleCmd$flags"
+                ),
+                gradleCommand(
+                    id = "org.cosmicide.plugins.gradle.cmd.build",
+                    title = "Gradle: Build",
+                    description = "Compile, test, and assemble the Gradle project",
+                    shellCommand = "$gradleCmd build$flags"
+                ),
+                gradleCommand(
+                    id = "org.cosmicide.plugins.gradle.cmd.test",
+                    title = "Gradle: Test",
+                    description = "Run all Gradle tests",
+                    shellCommand = "$gradleCmd test$flags"
+                ),
+                gradleCommand(
+                    id = "org.cosmicide.plugins.gradle.cmd.clean",
+                    title = "Gradle: Clean",
+                    description = "Clean Gradle build outputs",
+                    shellCommand = "$gradleCmd clean$flags"
+                ),
+                gradleCommand(
+                    id = "org.cosmicide.plugins.gradle.cmd.dependencies",
+                    title = "Gradle: Dependencies",
+                    description = "Display dependencies for the root Gradle project",
+                    shellCommand = "$gradleCmd dependencies$flags"
+                )
+            )
+        }
+
+        val javaActive = context.isPluginActive("org.cosmicide.plugins.java")
+        if (javaActive) {
+            context.logger.info("Gradle project support registered with active Java dependency")
+        } else {
+            context.logger.info("Gradle project support registered")
+        }
     }
 }
 
-private object GradleProjectTypeProvider : ProjectTypeProvider {
+private fun gradleConfiguredFlags(context: PluginContext): String = buildString {
+    if (context.settings.getBoolean("offlineMode", false)) append(" --offline")
+    if (context.settings.getBoolean("parallelBuilds", true)) append(" --parallel")
+    if (context.settings.getBoolean("stacktrace", false)) append(" --stacktrace")
+}
+
+private fun gradleShellCommand(projectRoot: File, preferWrapper: Boolean): String {
+    return if (preferWrapper && projectRoot.resolve("gradlew").isFile) "./gradlew" else GRADLE_COMMAND
+}
+
+private class GradleProjectActionProvider(
+    private val commands: CommandExecutionService
+) : ProjectActionProvider {
+    override val id = "org.cosmicide.plugins.gradle.actions"
+    override val displayName = "Gradle Actions"
+    override val description = "Clean build outputs, refresh dependencies, or stop Gradle daemons"
+
+    override fun actions(project: Project): List<ProjectAction> {
+        if (!GradleProjectTypeProvider.supports(project.root)) return emptyList()
+        return listOf(
+            ProjectAction(
+                id = "clean",
+                label = "Gradle: Clean",
+                description = "Clean Gradle build outputs"
+            ),
+            ProjectAction(
+                id = "refreshDependencies",
+                label = "Gradle: Refresh dependencies",
+                description = "Run Gradle with --refresh-dependencies"
+            ),
+            ProjectAction(
+                id = "stopDaemons",
+                label = "Gradle: Stop daemons",
+                description = "Stop background Gradle daemon processes"
+            )
+        )
+    }
+
+    override suspend fun execute(
+        request: ProjectActionRequest,
+        reporter: OperationReporter
+    ): ProjectActionResult {
+        val wrapper = request.project.root.resolve("gradlew")
+        val useWrapper = wrapper.isFile
+        if (useWrapper && !wrapper.canExecute()) runCatching { wrapper.setExecutable(true) }
+        val args = when (request.actionId) {
+            "clean" -> listOf("clean", "--console=plain")
+            "refreshDependencies" -> listOf(
+                "dependencies",
+                "--refresh-dependencies",
+                "--console=plain"
+            )
+
+            "stopDaemons" -> listOf("--stop")
+            else -> error("Unsupported Gradle action: ${request.actionId}")
+        }
+        val executable = if (useWrapper) wrapper.absolutePath else GRADLE_COMMAND
+        reporter.report(OperationUpdate("Running Gradle ${request.actionId}…\n"))
+        val result = commands.execute(
+            CommandRequest(
+                command = executable,
+                arguments = args,
+                workingDirectory = request.project.root
+            )
+        ) { chunk ->
+            reporter.report(OperationUpdate(chunk, kind = OperationMessageKind.OUTPUT))
+        }
+        check(result.successful) {
+            result.output.lineSequence().lastOrNull(String::isNotBlank)
+                ?: "Gradle failed (${result.exitCode})"
+        }
+        return ProjectActionResult("Gradle ${request.actionId} completed", refreshProject = true)
+    }
+}
+
+private object GradleCompletionProvider : CompletionProvider {
+    override val id = "org.cosmicide.plugins.gradle.completions"
+    override val displayName = "Gradle DSL Snippets"
+    override val description = "Provides common Gradle build script snippets"
+
+    override fun supports(context: EditorDocumentContext): Boolean {
+        val name = context.file.name
+        return name == "build.gradle.kts" || name == "build.gradle" ||
+                name == "settings.gradle.kts" || name == "settings.gradle"
+    }
+
+    override suspend fun provideCompletions(
+        context: EditorDocumentContext,
+        position: TextPosition,
+        prefix: String
+    ): List<CompletionItem> {
+        val isKts = context.extension == "kts"
+        val items = listOf(
+            CompletionItem(
+                label = "implementation",
+                kind = CompletionItemKind.Snippet,
+                detail = "Gradle dependency",
+                insertText = if (isKts) "implementation(\"group:artifact:version\")" else "implementation 'group:artifact:version'",
+                isSnippet = true
+            ),
+            CompletionItem(
+                label = "testImplementation",
+                kind = CompletionItemKind.Snippet,
+                detail = "Gradle test dependency",
+                insertText = if (isKts) "testImplementation(\"junit:junit:4.13.2\")" else "testImplementation 'junit:junit:4.13.2'",
+                isSnippet = true
+            ),
+            CompletionItem(
+                label = "dependencies",
+                kind = CompletionItemKind.Snippet,
+                detail = "Dependencies block",
+                insertText = "dependencies {\n    \n}",
+                isSnippet = true
+            ),
+            CompletionItem(
+                label = "plugins",
+                kind = CompletionItemKind.Snippet,
+                detail = "Plugins block",
+                insertText = if (isKts) "plugins {\n    id(\"java\")\n}" else "plugins {\n    id 'java'\n}",
+                isSnippet = true
+            ),
+            CompletionItem(
+                label = "tasks.register",
+                kind = CompletionItemKind.Snippet,
+                detail = "Register custom Gradle task",
+                insertText = if (isKts) {
+                    "tasks.register(\"customTask\") {\n    doLast {\n        println(\"Done\")\n    }\n}"
+                } else {
+                    "tasks.register('customTask') {\n    doLast {\n        println 'Done'\n    }\n}"
+                },
+                isSnippet = true
+            )
+        )
+        return if (prefix.isBlank()) items else items.filter {
+            it.label.startsWith(
+                prefix,
+                ignoreCase = true
+            )
+        }
+    }
+}
+
+internal object GradleProjectTypeProvider : ProjectTypeProvider {
     override val id = "org.cosmicide.plugins.gradle.projectType"
     override val displayName = "Gradle projects"
     override val description = "Recognizes Gradle builds and Gradle Wrapper projects"
@@ -424,6 +814,35 @@ class GradleProjectTaskProvider(
         taskCache[cacheKey] = GradleTaskCacheEntry(fingerprint, tasks)
         return tasks
     }
+
+    fun clearCache() {
+        taskCache.clear()
+    }
+}
+
+private object GradleRunConfigurationProvider : RunConfigurationProvider {
+    override val id = "org.cosmicide.plugins.gradle.runConfigurations"
+    override val displayName = "Gradle Run Configurations"
+    override val description =
+        "Runnable entry points and application targets detected in Gradle projects"
+
+    override fun supports(project: Project): Boolean =
+        GradleProjectTypeProvider.supports(project.root)
+
+    override suspend fun configurations(project: Project): List<RunConfiguration> {
+        if (!supports(project)) return emptyList()
+        val gradleCommand = gradleShellCommand(project.root)
+        return gradleRunTargets(project.root).map { target ->
+            RunConfiguration(
+                id = "$id.${target.commandId}",
+                name = "Gradle: ${target.label}",
+                command = target.command(gradleCommand),
+                workingDirectory = project.root,
+                description = target.description,
+                supportsDebug = target.mainClass != null
+            )
+        }
+    }
 }
 
 internal suspend fun gradleTasks(
@@ -432,6 +851,9 @@ internal suspend fun gradleTasks(
     commandService: CommandExecutionService
 ): List<ProjectTask> {
     val wrapper = projectRoot.resolve("gradlew")
+    if (wrapper.isFile && !wrapper.canExecute()) {
+        runCatching { wrapper.setExecutable(true) }
+    }
     val executable = if (wrapper.isFile && !wrapper.canExecute()) "sh" else gradleCommand
     val arguments = buildList {
         if (wrapper.isFile && !wrapper.canExecute()) add("./gradlew")
@@ -741,6 +1163,9 @@ private fun File.mergeGitignoreEntries(entries: List<String>) {
 
 private fun gradleShellCommand(projectRoot: File): String {
     val wrapper = projectRoot.resolve("gradlew")
+    if (wrapper.isFile && !wrapper.canExecute()) {
+        runCatching { wrapper.setExecutable(true) }
+    }
     return when {
         wrapper.isFile && wrapper.canExecute() -> "./gradlew"
         wrapper.isFile -> "sh ./gradlew"
@@ -788,9 +1213,13 @@ private val GRADLE_INSTALL_COMMAND = $$"""
     if [ ! -f "$HOME/.sdkman/bin/sdkman-init.sh" ]; then
         curl -s "https://get.sdkman.io" | bash
     fi
+    if [ -f "$HOME/.sdkman/etc/config" ]; then
+        sed -i -e 's/sdkman_auto_answer=false/sdkman_auto_answer=true/g' "$HOME/.sdkman/etc/config" 2>/dev/null || true
+    fi
+    export SDKMAN_DIR="$HOME/.sdkman"
     . "$HOME/.sdkman/bin/sdkman-init.sh"
-    sdk install java
-    sdk install gradle
+    sdk install java < /dev/null || true
+    sdk install gradle < /dev/null || true
 """.trimIndent()
 private const val GRADLE_COMMAND = "gradle"
 

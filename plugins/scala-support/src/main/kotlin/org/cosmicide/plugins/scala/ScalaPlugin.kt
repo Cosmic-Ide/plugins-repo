@@ -1,24 +1,39 @@
 package org.cosmicide.plugins.scala
 
+import kotlinx.coroutines.flow.map
+import org.cosmicide.command.IdeCommand
+import org.cosmicide.command.registerCommands
+import org.cosmicide.editor.EditorAction
+import org.cosmicide.editor.EditorActionPlacement
+import org.cosmicide.editor.EditorActionProvider
 import org.cosmicide.editor.EditorExtensionPoints
 import org.cosmicide.editor.LspServerConnection
 import org.cosmicide.editor.LspServerDefinition
 import org.cosmicide.editor.LspServerProvider
 import org.cosmicide.editor.LspServerRequest
+import org.cosmicide.editor.TreeSitterGrammarProvider
 import org.cosmicide.plugin.api.CosmicPlugin
 import org.cosmicide.plugin.api.PluginContext
 import org.cosmicide.plugin.api.PluginLogger
 import org.cosmicide.plugin.api.PluginSetupAction
+import org.cosmicide.plugin.api.launch
 import org.cosmicide.plugin.api.plugin
 import org.cosmicide.plugin.api.register
+import org.cosmicide.plugin.api.settings
+import org.cosmicide.project.CommandExecutionService
 import org.cosmicide.project.CommandRequest
 import org.cosmicide.project.IdeServices
+import org.cosmicide.project.OperationMessageKind
 import org.cosmicide.project.OperationReporter
 import org.cosmicide.project.OperationUpdate
 import org.cosmicide.project.PluginFormField
 import org.cosmicide.project.PluginFormFieldType
 import org.cosmicide.project.PluginFormOption
 import org.cosmicide.project.Project
+import org.cosmicide.project.ProjectAction
+import org.cosmicide.project.ProjectActionProvider
+import org.cosmicide.project.ProjectActionRequest
+import org.cosmicide.project.ProjectActionResult
 import org.cosmicide.project.ProjectCommand
 import org.cosmicide.project.ProjectCommandKind
 import org.cosmicide.project.ProjectCommandProvider
@@ -29,7 +44,16 @@ import org.cosmicide.project.ProjectExtensionPoints
 import org.cosmicide.project.ProjectTask
 import org.cosmicide.project.ProjectTaskProvider
 import org.cosmicide.project.ProjectTypeProvider
+import org.cosmicide.project.RunConfiguration
+import org.cosmicide.project.RunConfigurationProvider
 import org.cosmicide.project.ToolProcessService
+import org.cosmicide.ui.NotificationSeverity
+import org.cosmicide.ui.PluginSettingSpec
+import org.cosmicide.ui.QuickPickItem
+import org.cosmicide.ui.StatusBarAlignment
+import org.cosmicide.ui.StatusBarItem
+import org.cosmicide.ui.registerSettingsSchema
+import org.cosmicide.ui.registerStatusBarItem
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
@@ -47,10 +71,16 @@ class ScalaPlugin : CosmicPlugin by plugin(
 ) {
     override fun activate(context: PluginContext) {
         val processes = context.services.require(IdeServices.TOOL_PROCESS)
+        val commands = context.services.require(IdeServices.COMMAND_EXECUTION)
 
         context.register(
+            point = EditorExtensionPoints.TREE_SITTER_PROVIDER,
+            extension = ScalaTreeSitterGrammarProvider,
+            priority = 350
+        )
+        context.register(
             point = EditorExtensionPoints.LSP_SERVER_PROVIDER,
-            extension = MetalsServerProvider(processes, context.logger),
+            extension = MetalsServerProvider(processes, context, context.logger),
             priority = 350
         )
         context.register(
@@ -73,6 +103,177 @@ class ScalaPlugin : CosmicPlugin by plugin(
             extension = ScalaProjectTaskProvider,
             priority = 350
         )
+        context.register(
+            point = ProjectExtensionPoints.RUN_CONFIGURATION_PROVIDER,
+            extension = ScalaRunConfigurationProvider,
+            priority = 350
+        )
+        context.register(
+            point = ProjectExtensionPoints.ACTION_PROVIDER,
+            extension = ScalaProjectActionProvider(commands, context),
+            priority = 350
+        )
+        context.register(
+            point = EditorExtensionPoints.EDITOR_ACTION_PROVIDER,
+            extension = ScalaEditorActionProvider(context),
+            priority = 350
+        )
+        context.registerSettingsSchema(
+            id = "org.cosmicide.plugins.scala.settings",
+            label = "Scala (Metals)",
+            description = "Configure Metals language server and Scala build tool preferences"
+        ) {
+            section("Metals Language Server") {
+                add(
+                    PluginSettingSpec.IntSlider(
+                        key = "metalsHeapMb",
+                        title = "Metals max heap size",
+                        summary = "Maximum JVM memory (-Xmx) allocated to Metals",
+                        defaultValue = 1024,
+                        minValue = 512,
+                        maxValue = 4096,
+                        step = 256,
+                        unitSuffix = " MB"
+                    )
+                )
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "enableInlayHints",
+                        title = "Type & parameter inlay hints",
+                        summary = "Display inferred types and parameter hints from Metals",
+                        defaultValue = true
+                    )
+                )
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "enableSignatureHelp",
+                        title = "Signature help",
+                        summary = "Show Scala method signature popups",
+                        defaultValue = true
+                    )
+                )
+            }
+            section("Build Tool") {
+                add(
+                    PluginSettingSpec.Choice(
+                        key = "preferredBuildTool",
+                        title = "Preferred build tool",
+                        summary = "Override automatic build tool detection for Scala projects",
+                        defaultValue = "auto",
+                        options = listOf(
+                            PluginSettingSpec.ChoiceOption(
+                                "auto",
+                                "Auto-detect",
+                                "Detect sbt, Gradle, Maven, Mill, or Scala CLI"
+                            ),
+                            PluginSettingSpec.ChoiceOption("sbt", "sbt", "Always use sbt"),
+                            PluginSettingSpec.ChoiceOption(
+                                "scala-cli",
+                                "Scala CLI",
+                                "Always use scala-cli"
+                            ),
+                            PluginSettingSpec.ChoiceOption("mill", "Mill", "Always use Mill"),
+                            PluginSettingSpec.ChoiceOption("gradle", "Gradle", "Always use Gradle"),
+                            PluginSettingSpec.ChoiceOption("maven", "Maven", "Always use Maven")
+                        )
+                    )
+                )
+            }
+        }
+        context.registerStatusBarItem(
+            id = "org.cosmicide.plugins.scala.statusBar",
+            displayName = "Scala Status"
+        ) { statusContext ->
+            val project = statusContext.project
+            if (!ScalaProjectTypeProvider.supports(project.root)) {
+                return@registerStatusBarItem kotlinx.coroutines.flow.flowOf(null)
+            }
+            context.settings.observeString("preferredBuildTool", "auto").map { pref ->
+                val tool = resolveScalaBuildTool(project.root, pref)
+                StatusBarItem(
+                    id = "scala.status",
+                    text = "Scala · ${tool.displayName}",
+                    icon = "code",
+                    tooltip = "Click to run Scala build operations",
+                    alignment = StatusBarAlignment.END,
+                    priority = 150,
+                    onClick = {
+                        context.launch {
+                            val ui =
+                                context.services.get(IdeServices.USER_INTERACTION) ?: return@launch
+                            val picked = ui.showQuickPick(
+                                title = "Scala (${tool.displayName})",
+                                items = tool.operations.map { (op, label) ->
+                                    QuickPickItem(op, label, tool.command(op))
+                                },
+                                placeholder = "Select a Scala operation…"
+                            ) ?: return@launch
+                            context.services.get(IdeServices.TERMINAL)?.openTerminal(
+                                title = "Scala: ${picked.label}",
+                                workingDirectory = project.root,
+                                command = "sh",
+                                arguments = listOf("-c", tool.command(picked.id))
+                            )
+                        }
+                    }
+                )
+            }
+        }
+        context.registerCommands(
+            id = "org.cosmicide.plugins.scala.ideCommands",
+            displayName = "Scala Commands",
+            description = "Command Palette actions for Scala projects"
+        ) { cmdContext ->
+            val project = cmdContext.project ?: return@registerCommands emptyList()
+            if (!ScalaProjectTypeProvider.supports(project.root)) return@registerCommands emptyList()
+            val tool = scalaBuildTool(project.root)
+
+            fun scalaCommand(
+                operation: String,
+                title: String,
+                description: String
+            ) = IdeCommand(
+                id = "org.cosmicide.plugins.scala.cmd.$operation",
+                title = title,
+                category = "Scala",
+                description = description,
+                isEnabled = { ctx -> ctx.project?.let { ScalaProjectTypeProvider.supports(it.root) } == true },
+                execute = { ctx ->
+                    val activeProject = ctx.project ?: return@IdeCommand
+                    val activeTool = scalaBuildTool(activeProject.root)
+                    val terminal = context.services.get(IdeServices.TERMINAL)
+                    val ui = context.services.get(IdeServices.USER_INTERACTION)
+                    val opened = terminal?.openTerminal(
+                        title = title,
+                        workingDirectory = activeProject.root,
+                        command = "sh",
+                        arguments = listOf("-c", activeTool.command(operation))
+                    ) == true
+                    if (!opened) {
+                        ui?.notify(
+                            "Terminal service unavailable for $title",
+                            NotificationSeverity.WARNING
+                        )
+                    }
+                }
+            )
+
+            buildList {
+                add(
+                    scalaCommand(
+                        "resolve",
+                        "Scala: Resolve Dependencies",
+                        "Resolve dependencies with ${tool.displayName}"
+                    )
+                )
+                add(scalaCommand("build", "Scala: Build", "Build project with ${tool.displayName}"))
+                if (hasRunnableScalaSource(project.root)) {
+                    add(scalaCommand("run", "Scala: Run", "Run project with ${tool.displayName}"))
+                }
+                add(scalaCommand("test", "Scala: Test", "Run tests with ${tool.displayName}"))
+                add(scalaCommand("clean", "Scala: Clean", "Clean outputs with ${tool.displayName}"))
+            }
+        }
 
         context.logger.info("Scala language, project, and Metals support registered")
     }
@@ -80,6 +281,7 @@ class ScalaPlugin : CosmicPlugin by plugin(
 
 private class MetalsServerProvider(
     private val processes: ToolProcessService,
+    private val context: PluginContext,
     private val logger: PluginLogger
 ) : LspServerProvider {
     override val id = "org.cosmicide.plugins.scala.metals"
@@ -94,16 +296,31 @@ private class MetalsServerProvider(
         id = id,
         fileExtensions = SCALA_FILE_EXTENSIONS,
         displayName = "Metals",
-        connectionFactory = { MetalsServerConnection(processes, it, logger) },
-        textMateGrammarLink = SCALA_TEXTMATE_GRAMMAR,
-        enableInlayHints = true,
-        enableSignatureHelp = true,
+        connectionFactory = { MetalsServerConnection(processes, context, it, logger) },
+        treeSitterHighlightQuery = ScalaTreeSitterGrammarProvider.highlightQuery,
+        enableInlayHints = context.settings.getBoolean("enableInlayHints", true),
+        enableSignatureHelp = context.settings.getBoolean("enableSignatureHelp", true),
         initializationTimeoutMillis = 120_000
     )
 }
 
+private object ScalaTreeSitterGrammarProvider : TreeSitterGrammarProvider {
+    override val id = "org.cosmicide.plugins.scala.treesitter"
+    override val displayName = "Scala Tree-sitter highlighting"
+    override val languageId = "scala"
+    override val fileExtensions = SCALA_FILE_EXTENSIONS.toList()
+    override val highlightQuery: String by lazy {
+        ScalaPlugin::class.java.classLoader?.getResourceAsStream("tree-sitter/highlights.scm")
+            ?.bufferedReader()?.use { it.readText() }
+            ?: ScalaPlugin::class.java.getResourceAsStream("/tree-sitter/highlights.scm")
+                ?.bufferedReader()?.use { it.readText() }
+            ?: error("Scala highlights.scm not found")
+    }
+}
+
 private class MetalsServerConnection(
     private val processes: ToolProcessService,
+    private val context: PluginContext,
     private val request: LspServerRequest,
     private val logger: PluginLogger
 ) : LspServerConnection {
@@ -113,11 +330,15 @@ private class MetalsServerConnection(
     @Synchronized
     override fun start() {
         check(process == null) { "Metals connection has already started" }
+        val heapMb = context.settings.getInt("metalsHeapMb", 1024).coerceIn(512, 4096)
         process = processes.start(
             CommandRequest(
                 command = "metals",
                 workingDirectory = request.project.root,
-                environment = mapOf("COSMIC_PROJECT_ROOT" to request.project.root.absolutePath)
+                environment = mapOf(
+                    "COSMIC_PROJECT_ROOT" to request.project.root.absolutePath,
+                    "JAVA_OPTS" to "-Xmx${heapMb}m"
+                )
             ),
             redirectErrorStream = false
         ).also { started ->
@@ -142,7 +363,25 @@ private class MetalsServerConnection(
         runCatching { running.outputStream.close() }
         runCatching { running.inputStream.close() }
         runCatching { running.errorStream.close() }
-        if (running.isAlive) running.destroy()
+        if (running.isAlive) {
+            val exited = runCatching {
+                running.waitFor(
+                    3,
+                    java.util.concurrent.TimeUnit.SECONDS
+                )
+            }.getOrDefault(false)
+            if (!exited && running.isAlive) {
+                running.destroy()
+                if (runCatching {
+                        !running.waitFor(
+                            2,
+                            java.util.concurrent.TimeUnit.SECONDS
+                        )
+                    }.getOrDefault(true) && running.isAlive) {
+                    running.destroyForcibly()
+                }
+            }
+        }
     }
 
     private fun drainStderr(stderr: InputStream) {
@@ -304,6 +543,29 @@ private object ScalaProjectTaskProvider : ProjectTaskProvider {
                     group = tool.displayName
                 )
             }
+    }
+}
+
+private object ScalaRunConfigurationProvider : RunConfigurationProvider {
+    override val id = "org.cosmicide.plugins.scala.runConfigurations"
+    override val displayName = "Scala Run Configurations"
+    override val description = "Runnable Scala targets for the detected build tool"
+
+    override fun supports(project: Project): Boolean =
+        ScalaProjectTypeProvider.supports(project.root)
+
+    override suspend fun configurations(project: Project): List<RunConfiguration> {
+        if (!supports(project) || !hasRunnableScalaSource(project.root)) return emptyList()
+        val tool = scalaBuildTool(project.root)
+        return listOf(
+            RunConfiguration(
+                id = "$id.${tool.name.lowercase()}.run",
+                name = "Scala: Run (${tool.displayName})",
+                command = tool.command("run"),
+                workingDirectory = project.root,
+                description = "Run Scala application with ${tool.displayName}"
+            )
+        )
     }
 }
 
@@ -476,8 +738,6 @@ private const val SCALA_VERSION = "3.3.8"
 private const val SBT_VERSION = "1.12.11"
 private const val COURSIER_URL =
     "https://github.com/coursier/coursier/releases/download/v2.1.25-M26/cs-aarch64-pc-linux.gz"
-private const val SCALA_TEXTMATE_GRAMMAR =
-    "https://raw.githubusercontent.com/scala/vscode-scala-syntax/main/syntaxes/Scala.tmLanguage.json"
 private val SCALA_FILE_EXTENSIONS = setOf("scala", "sc", "sbt", "mill")
 private val SCALA_BUILD_MARKERS = setOf(
     "build.sbt",
@@ -512,3 +772,74 @@ private val SCALA_INSTALL_COMMAND = $$"""
     sdk install scala
     sdk install sbt
 """.trimIndent()
+
+private fun resolveScalaBuildTool(root: File, preferred: String): ScalaBuildTool =
+    when (preferred) {
+        "sbt" -> ScalaBuildTool.SBT
+        "gradle" -> ScalaBuildTool.GRADLE
+        "maven" -> ScalaBuildTool.MAVEN
+        "mill" -> ScalaBuildTool.MILL
+        "scala-cli" -> ScalaBuildTool.SCALA_CLI
+        else -> scalaBuildTool(root)
+    }
+
+private class ScalaProjectActionProvider(
+    private val commands: CommandExecutionService,
+    private val context: PluginContext
+) : ProjectActionProvider {
+    override val id = "org.cosmicide.plugins.scala.actions"
+    override val displayName = "Scala Actions"
+    override val description = "Compile or clean Scala projects"
+
+    override fun actions(project: Project): List<ProjectAction> {
+        if (!ScalaProjectTypeProvider.supports(project.root)) return emptyList()
+        return listOf(
+            ProjectAction("build", "Scala: Compile", "Compile the Scala project"),
+            ProjectAction("clean", "Scala: Clean", "Clean Scala build outputs")
+        )
+    }
+
+    override suspend fun execute(
+        request: ProjectActionRequest,
+        reporter: OperationReporter
+    ): ProjectActionResult {
+        val tool = resolveScalaBuildTool(
+            request.project.root,
+            context.settings.getString("preferredBuildTool", "auto")
+        )
+        val cmd = tool.command(request.actionId)
+        reporter.report(OperationUpdate("Running $cmd…\n"))
+        val res = commands.execute(
+            CommandRequest("sh", listOf("-c", cmd), request.project.root)
+        ) { chunk -> reporter.report(OperationUpdate(chunk, kind = OperationMessageKind.OUTPUT)) }
+        check(res.successful) { "$cmd failed (${res.exitCode})" }
+        return ProjectActionResult("Scala ${request.actionId} completed", refreshProject = true)
+    }
+}
+
+private class ScalaEditorActionProvider(
+    private val context: PluginContext
+) : EditorActionProvider {
+    override val id = "org.cosmicide.plugins.scala.editorActions"
+    override val displayName = "Scala File Actions"
+
+    override fun actions(project: Project, file: File?): List<EditorAction> {
+        if (file == null || file.extension.lowercase() !in setOf("scala", "sc")) return emptyList()
+        return listOf(
+            EditorAction(
+                id = "$id.runScript",
+                label = "Run ${file.name} (scala-cli)",
+                description = "Run this Scala file or worksheet via scala-cli",
+                placement = EditorActionPlacement.RUN_MENU
+            ) { ctx ->
+                val rel = file.relativeToOrNull(ctx.project.root)?.path ?: file.absolutePath
+                context.services.get(IdeServices.TERMINAL)?.openTerminal(
+                    title = "Run ${file.name}",
+                    workingDirectory = ctx.project.root,
+                    command = "scala-cli",
+                    arguments = listOf("run", rel)
+                )
+            }
+        )
+    }
+}

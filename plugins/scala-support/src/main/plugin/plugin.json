@@ -1,20 +1,41 @@
 {
+  "schemaVersion": 1,
   "id": "org.cosmicide.plugins.scala",
-  "name": "Scala Support",
+  "name": "Scala Language Tools (Metals)",
   "version": "1.0.0",
   "entryClass": "org.cosmicide.plugins.scala.ScalaPlugin",
-  "description": "Scala language support with Metals, sbt project templates, and integrated build tool workflows.",
+  "description": "Scala and sbt integration powered by Metals language server with code intelligence, worksheets, and build workflows.",
   "detailedDescription": "## Scala development\n\nDevelop Scala projects with Metals code intelligence and integrated build-system workflows.\n\n### Features\n\n- Completion, diagnostics, navigation, refactoring, signature help, and inlay hints from **Metals**\n- Scala 2 and Scala 3 syntax highlighting for `.scala`, `.sc`, `.sbt`, and `.mill` files\n- Automatic detection of sbt, Mill, Gradle, Maven, Scala CLI, and standard Scala source layouts\n- Scala 3 sbt application and library project templates\n- Build, run, test, dependency, console, and cleanup commands\n- Searchable tasks adapted to the detected Scala build tool\n\n### Setup\n\nAfter installation, run **Install Scala tools** once. This installs Metals, sbt, and Scala CLI with Coursier into Cosmic IDE's private toolchain.",
   "author": "Cosmic IDE",
   "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/scala-support",
   "classPath": [
     "plugin.apk"
   ],
+  "compatibility": {
+    "pluginApi": {
+      "minInclusive": "1.1.0",
+      "maxExclusive": "2.0.0"
+    },
+    "ideApi": {
+      "minInclusive": "1.1.0",
+      "maxExclusive": "2.0.0"
+    }
+  },
   "capabilities": [
-    "language-server",
-    "project-type",
-    "project-creation",
-    "project-commands",
-    "project-tasks"
+    "editor.lsp",
+    "editor.language",
+    "editor.action",
+    "project.type",
+    "project.create",
+    "project.actions",
+    "project.commands",
+    "project.tasks",
+    "project.run",
+    "commands.register",
+    "process.execute",
+    "terminal.open",
+    "ui.settings",
+    "ui.statusBar",
+    "ui.notifications"
   ]
 }

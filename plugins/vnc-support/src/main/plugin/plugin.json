@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "id": "org.cosmicide.plugins.vnc",
+  "name": "X11 & VNC Desktop Display",
+  "version": "1.0.0",
+  "entryClass": "org.cosmicide.plugins.vnc.VncPlugin",
+  "description": "Dedicated X11 / VNC desktop display tab (:1) for GUI applications in any language (Java, Python, C/C++, Rust, etc.).",
+  "detailedDescription": "## X11 & VNC Desktop Display\n\nProvides a dedicated **VNC Display** tab in the editor and configures `DISPLAY=:1` across Cosmic IDE so GUI applications in any language (Java AWT/Swing/JavaFX, Python Tkinter/PyGame/Qt, C/C++ SDL/GTK/X11, Rust, etc.) natively attach when launched with the IDE Run button or terminal.\n\n### Features\n\n- Dedicated **VNC Display** tab in the editor tab bar (not tied to Java or code previews)\n- Automatic `DISPLAY=:1` environment configuration and background TigerVNC (`Xvnc :1` + `openbox`) lifecycle management\n- Native attachment when pressing the IDE's **Run** button for Java, Python, C/C++, Rust, and other X11 programs\n- Interactive canvas with touch-to-mouse translation (tap, drag, right-click, scroll)\n- On-screen keyboard input bar transmitting standard X11 keysyms\n\n### Setup\n\nRun **Install TigerVNC and GUI dependencies** once to install `tigervnc`, `xorg-server-xvfb`, and `openbox`.",
+  "author": "Cosmic IDE",
+  "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/vnc-support",
+  "classPath": [
+    "plugin.apk"
+  ],
+  "compatibility": {
+    "pluginApi": {
+      "minInclusive": "1.1.0",
+      "maxExclusive": "2.0.0"
+    },
+    "ideApi": {
+      "minInclusive": "1.1.0",
+      "maxExclusive": "2.0.0"
+    }
+  },
+  "capabilities": [
+    "editor.preview",
+    "editor.action",
+    "project.commands",
+    "commands.register",
+    "process.execute",
+    "workspace.read",
+    "ui.settings",
+    "ui.statusBar",
+    "ui.notifications"
+  ]
+}

@@ -1,7 +1,7 @@
 package org.cosmicide.plugins.gradle
 
-import org.junit.jupiter.api.Test
-import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.Test
+import org.junit.Assert.assertTrue
 import java.io.File
 
 class GradlePluginTest {

@@ -27,10 +27,14 @@
             <option value="$PROJECT_DIR$/plugins/bun-support" />
             <option value="$PROJECT_DIR$/plugins/clangd-support" />
             <option value="$PROJECT_DIR$/plugins/cmake-support" />
+            <option value="$PROJECT_DIR$/plugins/dap-support" />
+            <option value="$PROJECT_DIR$/plugins/dart-support" />
             <option value="$PROJECT_DIR$/plugins/diff-support" />
+            <option value="$PROJECT_DIR$/plugins/flutter-support" />
             <option value="$PROJECT_DIR$/plugins/gleam-support" />
             <option value="$PROJECT_DIR$/plugins/go-support" />
             <option value="$PROJECT_DIR$/plugins/gradle-support" />
+            <option value="$PROJECT_DIR$/plugins/http-support" />
             <option value="$PROJECT_DIR$/plugins/java-support" />
             <option value="$PROJECT_DIR$/plugins/json-support" />
             <option value="$PROJECT_DIR$/plugins/lua-support" />
@@ -40,6 +44,7 @@
             <option value="$PROJECT_DIR$/plugins/rust-support" />
             <option value="$PROJECT_DIR$/plugins/scala-support" />
             <option value="$PROJECT_DIR$/plugins/swift-support" />
+            <option value="$PROJECT_DIR$/plugins/vnc-support" />
             <option value="$PROJECT_DIR$/plugins/vue-support" />
             <option value="$PROJECT_DIR$/plugins/web-support" />
             <option value="$PROJECT_DIR$/plugins/zig-support" />

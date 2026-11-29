@@ -1,20 +1,42 @@
 {
+  "schemaVersion": 1,
   "id": "org.cosmicide.plugins.go",
-  "name": "Go Support",
+  "name": "Go Language Intelligence (gopls)",
   "version": "1.0.0",
   "entryClass": "org.cosmicide.plugins.go.GoPlugin",
-  "description": "Go language support with gopls, project templates, and integrated Go workflows.",
+  "description": "Official Go language features powered by gopls with module management, test runner, code navigation, and formatting.",
   "detailedDescription": "## Go language support\n\nDevelop Go applications and libraries with gopls-powered code intelligence and integrated module workflows.\n\n### Features\n\n- Completion, diagnostics, navigation, formatting, and refactoring from **gopls**\n- Syntax highlighting for Go source files\n- Application and library project templates\n- Automatic detection of `go.mod` modules and `go.work` workspaces\n- Build, run, test, format, vet, and dependency commands\n\n### Setup\n\nRun **Install Go and gopls** to install the Go toolchain and language server. Open a directory containing `go.mod` or `go.work` to activate project support.",
   "author": "Cosmic IDE",
   "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/go-support",
   "classPath": [
     "plugin.apk"
   ],
+  "compatibility": {
+    "pluginApi": {
+      "minInclusive": "1.1.0",
+      "maxExclusive": "2.0.0"
+    },
+    "ideApi": {
+      "minInclusive": "1.1.0",
+      "maxExclusive": "2.0.0"
+    }
+  },
   "capabilities": [
-    "language-server",
-    "syntax-highlighting",
-    "project-type",
-    "project-creation",
-    "project-commands"
+    "editor.lsp",
+    "editor.language",
+    "editor.formatter",
+    "editor.action",
+    "project.type",
+    "project.create",
+    "project.actions",
+    "project.commands",
+    "project.tasks",
+    "project.run",
+    "commands.register",
+    "terminal.open",
+    "ui.settings",
+    "ui.statusBar",
+    "ui.notifications",
+    "process.execute"
   ]
 }

@@ -14,8 +14,8 @@ android {
         applicationId = "org.cosmicide.plugins.ant"
         minSdk = 28
         targetSdk = 37
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
     }
 
     buildTypes {
@@ -49,7 +49,11 @@ android {
 
 dependencies {
     compileOnly("org.invokevirtual.cosmicide:ide-api:3.0.1-SNAPSHOT")
+    compileOnly(files("../../../Cosmic-IDE/core/editor/build/outputs/aar/editor-debug.aar"))
     compileOnly(kotlin("stdlib"))
+    testImplementation("org.invokevirtual.cosmicide:ide-api:3.0.1-SNAPSHOT")
+    testImplementation(files("../../../Cosmic-IDE/core/editor/build/outputs/aar/editor-debug.aar"))
+    testImplementation(kotlin("stdlib"))
     testImplementation("junit:junit:4.13.2")
 }
 

@@ -1,16 +1,28 @@
 package org.cosmicide.plugins.gleam
 
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.runBlocking
+import org.cosmicide.command.IdeCommand
+import org.cosmicide.command.registerCommands
 import org.cosmicide.editor.EditorExtensionPoints
+import org.cosmicide.editor.EditorFormatterProvider
+import org.cosmicide.editor.EditorFormatterRequest
+import org.cosmicide.editor.EditorFormatterResult
 import org.cosmicide.editor.LspServerConnection
 import org.cosmicide.editor.LspServerDefinition
 import org.cosmicide.editor.LspServerProvider
 import org.cosmicide.editor.LspServerRequest
+import org.cosmicide.editor.TreeSitterGrammarProvider
 import org.cosmicide.plugin.api.CosmicPlugin
 import org.cosmicide.plugin.api.PluginContext
 import org.cosmicide.plugin.api.PluginLogger
 import org.cosmicide.plugin.api.PluginSetupAction
+import org.cosmicide.plugin.api.PluginStorage
+import org.cosmicide.plugin.api.launch
 import org.cosmicide.plugin.api.plugin
 import org.cosmicide.plugin.api.register
+import org.cosmicide.plugin.api.settings
+import org.cosmicide.plugin.api.storage
 import org.cosmicide.project.CommandExecutionService
 import org.cosmicide.project.CommandRequest
 import org.cosmicide.project.IdeServices
@@ -21,6 +33,10 @@ import org.cosmicide.project.PluginFormField
 import org.cosmicide.project.PluginFormFieldType
 import org.cosmicide.project.PluginFormOption
 import org.cosmicide.project.Project
+import org.cosmicide.project.ProjectAction
+import org.cosmicide.project.ProjectActionProvider
+import org.cosmicide.project.ProjectActionRequest
+import org.cosmicide.project.ProjectActionResult
 import org.cosmicide.project.ProjectCommand
 import org.cosmicide.project.ProjectCommandKind
 import org.cosmicide.project.ProjectCommandProvider
@@ -28,8 +44,19 @@ import org.cosmicide.project.ProjectCreationProvider
 import org.cosmicide.project.ProjectCreationRequest
 import org.cosmicide.project.ProjectCreationResult
 import org.cosmicide.project.ProjectExtensionPoints
+import org.cosmicide.project.ProjectTask
+import org.cosmicide.project.ProjectTaskProvider
 import org.cosmicide.project.ProjectTypeProvider
+import org.cosmicide.project.RunConfiguration
+import org.cosmicide.project.RunConfigurationProvider
 import org.cosmicide.project.ToolProcessService
+import org.cosmicide.ui.NotificationSeverity
+import org.cosmicide.ui.PluginSettingSpec
+import org.cosmicide.ui.QuickPickItem
+import org.cosmicide.ui.StatusBarAlignment
+import org.cosmicide.ui.StatusBarItem
+import org.cosmicide.ui.registerSettingsSchema
+import org.cosmicide.ui.registerStatusBarItem
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
@@ -50,9 +77,19 @@ class GleamPlugin : CosmicPlugin by plugin(
         val processService = context.services.require(IdeServices.TOOL_PROCESS)
 
         context.register(
-            point = EditorExtensionPoints.LSP_SERVER_PROVIDER,
-            extension = GleamAnalyzerProvider(processService, context.logger),
+            point = EditorExtensionPoints.TREE_SITTER_PROVIDER,
+            extension = GleamTreeSitterGrammarProvider,
             priority = 350
+        )
+        context.register(
+            point = EditorExtensionPoints.LSP_SERVER_PROVIDER,
+            extension = GleamAnalyzerProvider(processService, context, context.logger),
+            priority = 350
+        )
+        context.register(
+            point = EditorExtensionPoints.FORMATTER_PROVIDER,
+            extension = GleamFormatterProvider(commandService, context),
+            priority = 300
         )
         context.register(
             point = ProjectExtensionPoints.TYPE_PROVIDER,
@@ -69,13 +106,241 @@ class GleamPlugin : CosmicPlugin by plugin(
             extension = GleamProjectCommandProvider,
             priority = 350
         )
+        context.register(
+            point = ProjectExtensionPoints.TASK_PROVIDER,
+            extension = GleamProjectTaskProvider,
+            priority = 350
+        )
+        context.register(
+            point = ProjectExtensionPoints.ACTION_PROVIDER,
+            extension = GleamProjectActionProvider(commandService),
+            priority = 350
+        )
+        context.register(
+            point = ProjectExtensionPoints.RUN_CONFIGURATION_PROVIDER,
+            extension = GleamRunConfigurationProvider,
+            priority = 350
+        )
+        context.registerSettingsSchema(
+            id = "org.cosmicide.plugins.gleam.settings",
+            label = "Gleam",
+            description = "Configure Gleam target runtime and language server hints"
+        ) {
+            section("Gleam") {
+                add(
+                    PluginSettingSpec.Choice(
+                        key = "defaultTarget",
+                        title = "Default target runtime",
+                        summary = "Target passed to Gleam run/build tasks",
+                        defaultValue = "erlang",
+                        options = listOf(
+                            PluginSettingSpec.ChoiceOption("erlang", "Erlang"),
+                            PluginSettingSpec.ChoiceOption("javascript", "JavaScript")
+                        )
+                    )
+                )
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "enableInlayHints",
+                        title = "Enable gleam lsp inlay hints",
+                        summary = "Show inferred type annotations inline",
+                        defaultValue = true
+                    )
+                )
+            }
+        }
+        context.registerStatusBarItem(
+            id = "org.cosmicide.plugins.gleam.statusBar",
+            displayName = "Gleam Status"
+        ) { statusContext ->
+            val project = statusContext.project
+            if (!GleamProjectTypeProvider.supports(project.root)) return@registerStatusBarItem flowOf(
+                null
+            )
+            val target =
+                gleamTarget(project.root) ?: context.settings.getString("defaultTarget", "erlang")
+            flowOf(
+                StatusBarItem(
+                    id = "gleam.status",
+                    text = "Gleam · $target",
+                    icon = "code",
+                    tooltip = "Click to run Gleam commands",
+                    alignment = StatusBarAlignment.END,
+                    priority = 150,
+                    onClick = {
+                        context.launch {
+                            val ui =
+                                context.services.get(IdeServices.USER_INTERACTION) ?: return@launch
+                            val picked = ui.showQuickPick(
+                                title = "Gleam ($target)",
+                                items = listOf(
+                                    QuickPickItem("check", "gleam check", "Type-check project"),
+                                    QuickPickItem("build", "gleam build", "Compile project"),
+                                    QuickPickItem("run", "gleam run", "Build and run"),
+                                    QuickPickItem("test", "gleam test", "Run tests"),
+                                    QuickPickItem("format", "gleam format", "Format sources")
+                                ),
+                                placeholder = "Select a Gleam command…"
+                            ) ?: return@launch
+                            context.services.get(IdeServices.TERMINAL)?.openTerminal(
+                                title = picked.label,
+                                workingDirectory = project.root,
+                                command = "gleam",
+                                arguments = listOf(picked.id)
+                            )
+                        }
+                    }
+                )
+            )
+        }
+        context.registerCommands(
+            id = "org.cosmicide.plugins.gleam.ideCommands",
+            displayName = "Gleam commands",
+            description = "Command Palette actions for Gleam toolchain and project workflows"
+        ) {
+            listOf(
+                IdeCommand(
+                    id = "org.cosmicide.plugins.gleam.cmd.installToolchain",
+                    title = "Gleam: Install toolchain",
+                    category = "Gleam",
+                    description = "Install the Gleam compiler and language server"
+                ) { cmdContext ->
+                    val workingDir = cmdContext.project?.root
+                        ?: context.services.get(IdeServices.WORKSPACE)?.activeProject?.value?.root
+                        ?: context.services.get(PluginStorage.KEY)?.dataDir
+                        ?: File(".")
+                    val terminal = context.services.get(IdeServices.TERMINAL)
+                    val ui = context.services.get(IdeServices.USER_INTERACTION)
+                    if (terminal?.openTerminal(
+                            "Install Gleam",
+                            workingDir,
+                            "sh",
+                            listOf("-c", GLEAM_INSTALL_COMMAND)
+                        ) == true
+                    ) {
+                        ui?.notify("Installing Gleam…", NotificationSeverity.INFO)
+                    } else {
+                        ui?.notify("Terminal service unavailable", NotificationSeverity.WARNING)
+                    }
+                },
+                gleamCommand(
+                    context,
+                    "check",
+                    "Gleam: Check",
+                    "Type-check the project",
+                    listOf("check")
+                ),
+                gleamCommand(
+                    context,
+                    "build",
+                    "Gleam: Build",
+                    "Compile the project",
+                    listOf("build")
+                ),
+                gleamCommand(
+                    context,
+                    "run",
+                    "Gleam: Run",
+                    "Compile and run the project",
+                    listOf("run")
+                ),
+                gleamCommand(
+                    context,
+                    "dev",
+                    "Gleam: Run dev module",
+                    "Run the project's development module",
+                    listOf("dev")
+                ),
+                gleamCommand(
+                    context,
+                    "test",
+                    "Gleam: Test",
+                    "Run the project tests",
+                    listOf("test")
+                ),
+                gleamCommand(
+                    context,
+                    "format",
+                    "Gleam: Format",
+                    "Format all Gleam source files",
+                    listOf("format")
+                ),
+                gleamCommand(
+                    context,
+                    "depsUpdate",
+                    "Gleam: Update dependencies",
+                    "Update dependencies to compatible versions",
+                    listOf("update")
+                ),
+                gleamCommand(
+                    context,
+                    "clean",
+                    "Gleam: Clean",
+                    "Delete the project's build artifacts",
+                    listOf("clean")
+                )
+            )
+        }
 
         context.logger.info("Gleam language and gleam project support registered")
     }
 }
 
+private fun gleamCommand(
+    context: PluginContext,
+    key: String,
+    title: String,
+    description: String,
+    args: List<String>
+): IdeCommand = IdeCommand(
+    id = "org.cosmicide.plugins.gleam.cmd.$key",
+    title = title,
+    category = "Gleam",
+    description = description,
+    isEnabled = { cmdContext ->
+        val project = cmdContext.project
+        project != null && GleamProjectTypeProvider.supports(project.root)
+    }
+) { cmdContext ->
+    val project = cmdContext.project ?: return@IdeCommand
+    val terminal = context.services.get(IdeServices.TERMINAL)
+    val ui = context.services.get(IdeServices.USER_INTERACTION)
+    if (terminal?.openTerminal(title, project.root, "gleam", args) != true) {
+        ui?.notify("Terminal service unavailable", NotificationSeverity.WARNING)
+    }
+}
+
+private object GleamRunConfigurationProvider : RunConfigurationProvider {
+    override val id = "org.cosmicide.plugins.gleam.runConfigurations"
+    override val displayName = "Gleam run configurations"
+    override val description = "Run configurations for Gleam projects"
+
+    override fun supports(project: Project): Boolean =
+        GleamProjectTypeProvider.supports(project.root)
+
+    override suspend fun configurations(project: Project): List<RunConfiguration> {
+        return listOf(
+            RunConfiguration(
+                id = "org.cosmicide.plugins.gleam.run.default",
+                name = "Gleam Run",
+                command = "gleam run",
+                workingDirectory = project.root,
+                description = "Compile and run the Gleam project"
+            ),
+            RunConfiguration(
+                id = "org.cosmicide.plugins.gleam.run.dev",
+                name = "Gleam Dev",
+                command = "gleam dev",
+                workingDirectory = project.root,
+                description = "Run the project's development module"
+            )
+        )
+    }
+}
+
 private class GleamAnalyzerProvider(
     private val processes: ToolProcessService,
+    private val context: PluginContext,
     private val logger: PluginLogger
 ) : LspServerProvider {
     override val id = "org.cosmicide.plugins.gleam.lsp"
@@ -95,11 +360,139 @@ private class GleamAnalyzerProvider(
             connectionFactory = {
                 GleamAnalyzerConnection(processes, it, logger)
             },
-            textMateGrammarLink = GLEAM_TEXTMATE_GRAMMAR,
-            enableInlayHints = true,
+            treeSitterHighlightQuery = GleamTreeSitterGrammarProvider.highlightQuery,
+            enableInlayHints = context.settings.getBoolean("enableInlayHints", true),
             enableSignatureHelp = true,
             initializationTimeoutMillis = 120_000
         )
+    }
+}
+
+private fun gleamTarget(root: File): String? {
+    val toml = root.resolve("gleam.toml")
+    if (!toml.isFile) return null
+    val text = runCatching { toml.readText() }.getOrDefault("")
+    return Regex("""(?m)^\s*target\s*=\s*["']([^"']+)["']""").find(text)?.groupValues?.getOrNull(1)
+}
+
+private class GleamFormatterProvider(
+    private val commands: CommandExecutionService,
+    private val context: PluginContext
+) : EditorFormatterProvider {
+    override val id = "org.cosmicide.plugins.gleam.formatter"
+    override val displayName = "gleam format"
+    override val priority = 300
+
+    override fun supports(request: EditorFormatterRequest): Boolean =
+        request.file.extension.equals("gleam", ignoreCase = true)
+
+    override fun format(request: EditorFormatterRequest): EditorFormatterResult = runBlocking {
+        formatAsync(request)
+    }
+
+    override suspend fun formatAsync(request: EditorFormatterRequest): EditorFormatterResult {
+        val workDir = request.project?.root ?: request.file.parentFile ?: File("/")
+        if (!commands.isCommandAvailable(
+                "gleam",
+                workDir
+            )
+        ) return EditorFormatterResult(request.text)
+        val tempFile = context.storage.resolveCache("gleamfmt-${System.nanoTime()}.gleam")
+        return try {
+            tempFile.parentFile?.mkdirs()
+            tempFile.writeText(request.text)
+            val res = commands.execute(
+                CommandRequest(
+                    "gleam",
+                    listOf("format", tempFile.absolutePath),
+                    workDir
+                )
+            )
+            if (res.successful) EditorFormatterResult(tempFile.readText()) else EditorFormatterResult(
+                request.text
+            )
+        } finally {
+            runCatching { tempFile.delete() }
+        }
+    }
+}
+
+private object GleamProjectTaskProvider : ProjectTaskProvider {
+    override val id = "org.cosmicide.plugins.gleam.tasks"
+    override val displayName = "Gleam Tasks"
+
+    override fun supports(project: Project): Boolean =
+        GleamProjectTypeProvider.supports(project.root)
+
+    override suspend fun tasks(project: Project): List<ProjectTask> = listOf(
+        ProjectTask(
+            "$id.check",
+            "gleam check",
+            "gleam check",
+            "Type-check project",
+            "Verification"
+        ),
+        ProjectTask("$id.build", "gleam build", "gleam build", "Compile Gleam project", "Build"),
+        ProjectTask("$id.run", "gleam run", "gleam run", "Run Gleam application", "Run"),
+        ProjectTask("$id.test", "gleam test", "gleam test", "Run Gleam tests", "Verification"),
+        ProjectTask(
+            "$id.format",
+            "gleam format",
+            "gleam format",
+            "Format Gleam files",
+            "Formatting"
+        ),
+        ProjectTask(
+            "$id.docs",
+            "gleam docs build",
+            "gleam docs build",
+            "Build HTML documentation",
+            "Documentation"
+        ),
+        ProjectTask("$id.clean", "gleam clean", "gleam clean", "Clean build artifacts", "Lifecycle")
+    )
+}
+
+private class GleamProjectActionProvider(
+    private val commands: CommandExecutionService
+) : ProjectActionProvider {
+    override val id = "org.cosmicide.plugins.gleam.actions"
+    override val displayName = "Gleam Actions"
+
+    override fun actions(project: Project): List<ProjectAction> {
+        if (!GleamProjectTypeProvider.supports(project.root)) return emptyList()
+        return listOf(
+            ProjectAction("update", "Gleam: Update dependencies", "Run gleam update"),
+            ProjectAction("clean", "Gleam: Clean", "Run gleam clean")
+        )
+    }
+
+    override suspend fun execute(
+        request: ProjectActionRequest,
+        reporter: OperationReporter
+    ): ProjectActionResult {
+        val cmd = request.actionId
+        require(cmd == "update" || cmd == "clean") { "Unsupported Gleam action: $cmd" }
+        val res =
+            commands.execute(CommandRequest("gleam", listOf(cmd), request.project.root)) { chunk ->
+                reporter.report(OperationUpdate(chunk, kind = OperationMessageKind.OUTPUT))
+            }
+        check(res.successful) { "gleam $cmd failed (${res.exitCode})" }
+        return ProjectActionResult("gleam $cmd completed", refreshProject = true)
+    }
+}
+
+private object GleamTreeSitterGrammarProvider : TreeSitterGrammarProvider {
+    override val id = "org.cosmicide.plugins.gleam.treesitter"
+    override val displayName = "Gleam Tree-sitter highlighting"
+    override val languageId = "gleam"
+    override val fileExtensions = listOf("gleam")
+    override val highlightQuery: String by lazy {
+        GleamPlugin::class.java.classLoader?.getResourceAsStream("tree-sitter/highlights.scm")
+            ?.bufferedReader()?.use { it.readText() }
+            ?: GleamPlugin::class.java.getResourceAsStream("/tree-sitter/highlights.scm")
+                ?.bufferedReader()?.use { it.readText() }
+            ?: error("Gleam highlights.scm not found")
     }
 }
 
@@ -146,7 +539,25 @@ private class GleamAnalyzerConnection(
         runCatching { running.outputStream.close() }
         runCatching { running.inputStream.close() }
         runCatching { running.errorStream.close() }
-        if (running.isAlive) running.destroy()
+        if (running.isAlive) {
+            val exited = runCatching {
+                running.waitFor(
+                    3,
+                    java.util.concurrent.TimeUnit.SECONDS
+                )
+            }.getOrDefault(false)
+            if (!exited && running.isAlive) {
+                running.destroy()
+                if (runCatching {
+                        !running.waitFor(
+                            2,
+                            java.util.concurrent.TimeUnit.SECONDS
+                        )
+                    }.getOrDefault(true) && running.isAlive) {
+                    running.destroyForcibly()
+                }
+            }
+        }
     }
 
     private fun drainStderr(stderr: InputStream) {
@@ -438,7 +849,5 @@ private object GleamProjectCommandProvider : ProjectCommandProvider {
 
 private val GLEAM_INSTALL_COMMAND = """
     set -e
-    pacman -S --needed --noconfirm gcc gleam
+    pacman -Sy --needed --noconfirm gcc gleam
 """.trimIndent()
-private const val GLEAM_TEXTMATE_GRAMMAR =
-    "https://raw.githubusercontent.com/gleam-lang/vscode-gleam/refs/heads/main/syntaxes/gleam.tmLanguage.json"

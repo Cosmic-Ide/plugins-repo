@@ -1,0 +1,44 @@
+{
+  "schemaVersion": 1,
+  "id": "org.cosmicide.plugins.dart",
+  "name": "Dart Language Intelligence",
+  "version": "1.1.0",
+  "entryClass": "org.cosmicide.plugins.dart.DartPlugin",
+  "description": "Comprehensive Dart development support with Dart Analysis Server, pub package manager, and executable project templates.",
+  "detailedDescription": "## Dart development\n\nBuild and maintain Dart projects with code intelligence powered by the **Dart Analysis Server** and integrated Pub workflows.\n\n### Features\n\n- Completion, diagnostics, navigation, refactoring, and code actions from **dart analysis server**\n- Automatic detection of projects containing `pubspec.yaml`\n- Console, package, and CLI project templates\n- Pub actions for get, upgrade, outdated, run, test, and build\n\n### Setup\n\nAfter installation, run **Install Dart SDK** once. Existing Dart projects are recognized when you open their project directory.",
+  "author": "Cosmic IDE",
+  "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/dart-support",
+  "classPath": [
+    "plugin.apk"
+  ],
+  "compatibility": {
+    "pluginApi": {
+      "minInclusive": "1.1.0",
+      "maxExclusive": "2.0.0"
+    },
+    "ideApi": {
+      "minInclusive": "1.1.0",
+      "maxExclusive": "2.0.0"
+    }
+  },
+  "capabilities": [
+    "editor.lsp",
+    "editor.language",
+    "editor.formatter",
+    "editor.action",
+    "editor.intelligence",
+    "editor.debugger",
+    "project.type",
+    "project.create",
+    "project.actions",
+    "project.commands",
+    "project.tasks",
+    "project.run",
+    "commands.register",
+    "process.execute",
+    "terminal.open",
+    "ui.settings",
+    "ui.statusBar",
+    "ui.notifications"
+  ]
+}

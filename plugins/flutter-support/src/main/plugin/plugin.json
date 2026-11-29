@@ -1,0 +1,51 @@
+{
+  "schemaVersion": 1,
+  "id": "org.cosmicide.plugins.flutter",
+  "name": "Flutter Mobile & Multiplatform",
+  "version": "1.1.0",
+  "entryClass": "org.cosmicide.plugins.flutter.FlutterPlugin",
+  "description": "Complete Flutter app development suite with SDK management, multiplatform project templates, and hot build workflows.",
+  "detailedDescription": "## Flutter development\n\nCreate and maintain Flutter apps with integrated Flutter tooling. Works best with **Dart Support** installed for full language intelligence.\n\n### Features\n\n- Automatic detection of projects containing `pubspec.yaml` with Flutter dependencies\n- Flutter app, module, and plugin project templates\n- Flutter actions for pub get, run, build, test, clean, and doctor\n- Quick access to device selection and build variants\n\n### Setup\n\nAfter installation, run **Install Flutter SDK** once. Install **Dart Support** for Dart language features and analysis server integration. Existing Flutter projects are recognized when you open their project directory.",
+  "author": "Cosmic IDE",
+  "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/flutter-support",
+  "classPath": [
+    "plugin.apk"
+  ],
+  "compatibility": {
+    "pluginApi": {
+      "minInclusive": "1.1.0",
+      "maxExclusive": "2.0.0"
+    },
+    "ideApi": {
+      "minInclusive": "1.1.0",
+      "maxExclusive": "2.0.0"
+    }
+  },
+  "dependencies": [
+    {
+      "id": "org.cosmicide.plugins.dart",
+      "minVersion": "1.0.0",
+      "optional": false
+    },
+    {
+      "id": "org.cosmicide.plugins.android",
+      "minVersion": "1.0.0",
+      "optional": false
+    }
+  ],
+  "capabilities": [
+    "editor.intelligence",
+    "project.type",
+    "project.create",
+    "project.actions",
+    "project.commands",
+    "project.tasks",
+    "project.run",
+    "commands.register",
+    "process.execute",
+    "terminal.open",
+    "ui.settings",
+    "ui.statusBar",
+    "ui.notifications"
+  ]
+}

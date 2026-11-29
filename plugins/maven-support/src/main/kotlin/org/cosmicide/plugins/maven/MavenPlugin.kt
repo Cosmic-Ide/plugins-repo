@@ -1,10 +1,24 @@
 package org.cosmicide.plugins.maven
 
+import kotlinx.coroutines.flow.map
+import org.cosmicide.command.IdeCommand
+import org.cosmicide.command.registerCommands
+import org.cosmicide.core.editor.completion.CompletionItem
+import org.cosmicide.core.editor.completion.CompletionItemKind
+import org.cosmicide.core.editor.model.TextPosition
+import org.cosmicide.editor.CompletionProvider
+import org.cosmicide.editor.EditorDocumentContext
+import org.cosmicide.editor.EditorExtensionPoints
 import org.cosmicide.plugin.api.CosmicPlugin
 import org.cosmicide.plugin.api.PluginContext
 import org.cosmicide.plugin.api.PluginSetupAction
+import org.cosmicide.plugin.api.events
+import org.cosmicide.plugin.api.isPluginActive
+import org.cosmicide.plugin.api.launch
+import org.cosmicide.plugin.api.observe
 import org.cosmicide.plugin.api.plugin
 import org.cosmicide.plugin.api.register
+import org.cosmicide.plugin.api.settings
 import org.cosmicide.project.CommandExecutionService
 import org.cosmicide.project.CommandRequest
 import org.cosmicide.project.IdeServices
@@ -15,6 +29,10 @@ import org.cosmicide.project.PluginFormField
 import org.cosmicide.project.PluginFormFieldType
 import org.cosmicide.project.PluginFormOption
 import org.cosmicide.project.Project
+import org.cosmicide.project.ProjectAction
+import org.cosmicide.project.ProjectActionProvider
+import org.cosmicide.project.ProjectActionRequest
+import org.cosmicide.project.ProjectActionResult
 import org.cosmicide.project.ProjectCommand
 import org.cosmicide.project.ProjectCommandKind
 import org.cosmicide.project.ProjectCommandProvider
@@ -25,7 +43,19 @@ import org.cosmicide.project.ProjectExtensionPoints
 import org.cosmicide.project.ProjectTask
 import org.cosmicide.project.ProjectTaskProvider
 import org.cosmicide.project.ProjectTypeProvider
+import org.cosmicide.project.RunConfiguration
+import org.cosmicide.project.RunConfigurationProvider
+import org.cosmicide.ui.NotificationSeverity
+import org.cosmicide.ui.PluginSettingSpec
+import org.cosmicide.ui.QuickPickItem
+import org.cosmicide.ui.StatusBarAlignment
+import org.cosmicide.ui.StatusBarItem
+import org.cosmicide.ui.StatusBarTone
+import org.cosmicide.ui.registerSettingsSchema
+import org.cosmicide.ui.registerStatusBarItem
+import org.cosmicide.workspace.WorkspaceEvent
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 class MavenPlugin : CosmicPlugin by plugin(
     id = "org.cosmicide.plugins.maven",
@@ -44,9 +74,12 @@ class MavenPlugin : CosmicPlugin by plugin(
     override fun activate(context: PluginContext) {
         val commandService = context.services.require(IdeServices.COMMAND_EXECUTION)
 
-        // Create task provider instance using singleton
-        val mavenTaskProvider = MavenProjectTaskProvider.getInstance()
+        val mavenTaskProvider = MavenProjectTaskProvider()
         taskProvider = mavenTaskProvider
+        context.registerDisposable {
+            mavenTaskProvider.clearAll()
+            taskProvider = null
+        }
 
         context.register(
             point = ProjectExtensionPoints.TYPE_PROVIDER,
@@ -68,8 +101,202 @@ class MavenPlugin : CosmicPlugin by plugin(
             extension = mavenTaskProvider,
             priority = 350
         )
+        context.register(
+            point = ProjectExtensionPoints.RUN_CONFIGURATION_PROVIDER,
+            extension = MavenRunConfigurationProvider,
+            priority = 350
+        )
+        context.register(
+            point = ProjectExtensionPoints.ACTION_PROVIDER,
+            extension = MavenProjectActionProvider(commandService),
+            priority = 350
+        )
+        context.register(
+            point = EditorExtensionPoints.COMPLETION_PROVIDER,
+            extension = MavenCompletionProvider,
+            priority = 350
+        )
+        context.registerSettingsSchema(
+            id = "org.cosmicide.plugins.maven.settings",
+            label = "Apache Maven",
+            description = "Configure Maven offline mode, test skipping, and parallel threads"
+        ) {
+            section("Build Options") {
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "offlineMode",
+                        title = "Offline mode (-o)",
+                        summary = "Do not attempt network downloads when resolving dependencies",
+                        defaultValue = false
+                    )
+                )
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "skipTests",
+                        title = "Skip tests on package (-DskipTests)",
+                        summary = "Skip running unit tests during Maven package commands",
+                        defaultValue = false
+                    )
+                )
+                add(
+                    PluginSettingSpec.IntSlider(
+                        key = "threads",
+                        title = "Build threads (-T)",
+                        summary = "Number of threads used by Maven reactor builds",
+                        defaultValue = 1,
+                        minValue = 1,
+                        maxValue = 8
+                    )
+                )
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "debugOutput",
+                        title = "Debug output (-X)",
+                        summary = "Produce execution debug output for troubleshooting",
+                        defaultValue = false
+                    )
+                )
+            }
+        }
+        context.registerStatusBarItem(
+            id = "org.cosmicide.plugins.maven.statusBar",
+            displayName = "Maven Status"
+        ) { statusContext ->
+            val project = statusContext.project
+            if (!MavenProjectTypeProvider.supports(project.root)) {
+                return@registerStatusBarItem kotlinx.coroutines.flow.flowOf(null)
+            }
+            val artifact = mavenRootArtifactId(project.root) ?: project.name
+            context.settings.observeBoolean("offlineMode", false).map { offline ->
+                StatusBarItem(
+                    id = "maven.status",
+                    text = if (offline) "Maven · $artifact (Offline)" else "Maven · $artifact",
+                    icon = "build",
+                    tooltip = "Click to run Maven goals",
+                    alignment = StatusBarAlignment.END,
+                    priority = 150,
+                    tone = if (offline) StatusBarTone.WARNING else StatusBarTone.NEUTRAL,
+                    onClick = {
+                        context.launch {
+                            val ui =
+                                context.services.get(IdeServices.USER_INTERACTION) ?: return@launch
+                            val picked = ui.showQuickPick(
+                                title = "Maven Goals",
+                                items = listOf(
+                                    QuickPickItem("compile", "mvn compile", "Compile main sources"),
+                                    QuickPickItem("test", "mvn test", "Run unit tests"),
+                                    QuickPickItem(
+                                        "package",
+                                        "mvn package",
+                                        "Build JAR/WAR package"
+                                    ),
+                                    QuickPickItem("clean", "mvn clean", "Clean target directory"),
+                                    QuickPickItem(
+                                        "dependency:tree",
+                                        "mvn dependency:tree",
+                                        "Inspect dependency tree"
+                                    )
+                                ),
+                                placeholder = "Select a Maven goal…"
+                            ) ?: return@launch
+                            val args = mavenConfiguredArgs(context, picked.id.split(' '))
+                            context.services.get(IdeServices.TERMINAL)?.openTerminal(
+                                title = picked.label,
+                                workingDirectory = project.root,
+                                command = "mvn",
+                                arguments = args
+                            )
+                        }
+                    }
+                )
+            }
+        }
+        context.launch {
+            context.events.observe<WorkspaceEvent.DocumentSaved>().collect { event ->
+                if (event.file.name == "pom.xml") {
+                    mavenTaskProvider.clearCache(event.project.root)
+                }
+            }
+        }
+        context.registerCommands(
+            id = "org.cosmicide.plugins.maven.ideCommands",
+            displayName = "Maven Commands",
+            description = "Command Palette actions for Maven projects"
+        ) { cmdContext ->
+            val project = cmdContext.project ?: return@registerCommands emptyList()
+            if (!MavenProjectTypeProvider.supports(project.root)) return@registerCommands emptyList()
 
-        context.logger.info("Maven project support registered")
+            fun mavenCommand(
+                id: String,
+                title: String,
+                description: String,
+                args: List<String>
+            ) = IdeCommand(
+                id = id,
+                title = title,
+                category = "Maven",
+                description = description,
+                isEnabled = { ctx -> ctx.project?.let { MavenProjectTypeProvider.supports(it.root) } == true },
+                execute = { ctx ->
+                    val activeProject = ctx.project ?: return@IdeCommand
+                    val terminal = context.services.get(IdeServices.TERMINAL)
+                    val ui = context.services.get(IdeServices.USER_INTERACTION)
+                    val finalArgs = mavenConfiguredArgs(context, args)
+                    val opened = terminal?.openTerminal(
+                        title = title,
+                        workingDirectory = activeProject.root,
+                        command = "mvn",
+                        arguments = finalArgs
+                    ) == true
+                    if (!opened) {
+                        ui?.notify(
+                            "Terminal service unavailable for $title",
+                            NotificationSeverity.WARNING
+                        )
+                    }
+                }
+            )
+
+            listOf(
+                mavenCommand(
+                    id = "org.cosmicide.plugins.maven.cmd.sync",
+                    title = "Maven: Sync Project",
+                    description = "Resolve Maven dependencies and go offline",
+                    args = listOf("dependency:resolve", "dependency:go-offline")
+                ),
+                mavenCommand(
+                    id = "org.cosmicide.plugins.maven.cmd.build",
+                    title = "Maven: Build",
+                    description = "Compile, test, and package the Maven project",
+                    args = listOf("package")
+                ),
+                mavenCommand(
+                    id = "org.cosmicide.plugins.maven.cmd.test",
+                    title = "Maven: Test",
+                    description = "Run the Maven test phase",
+                    args = listOf("test")
+                ),
+                mavenCommand(
+                    id = "org.cosmicide.plugins.maven.cmd.clean",
+                    title = "Maven: Clean",
+                    description = "Clean Maven build outputs",
+                    args = listOf("clean")
+                ),
+                mavenCommand(
+                    id = "org.cosmicide.plugins.maven.cmd.dependencyTree",
+                    title = "Maven: Dependency Tree",
+                    description = "Display Maven dependency tree",
+                    args = listOf("dependency:tree")
+                )
+            )
+        }
+
+        val javaActive = context.isPluginActive("org.cosmicide.plugins.java")
+        if (javaActive) {
+            context.logger.info("Maven project support registered with active Java dependency")
+        } else {
+            context.logger.info("Maven project support registered")
+        }
     }
 
     /**
@@ -408,10 +635,10 @@ class MavenProjectTaskProvider : ProjectTaskProvider {
         "Choose a lifecycle phase or plugin goal discovered from the Maven project"
 
     // Cache for task lists, keyed by project root path
-    private val taskCache = mutableMapOf<String, List<ProjectTask>>()
+    private val taskCache = ConcurrentHashMap<String, List<ProjectTask>>()
 
     // Track projects that have been synced and need cache refresh
-    private val syncedProjects = mutableSetOf<String>()
+    private val syncedProjects = ConcurrentHashMap.newKeySet<String>()
 
     override fun supports(project: Project): Boolean =
         MavenProjectTypeProvider.supports(project.root)
@@ -420,10 +647,8 @@ class MavenProjectTaskProvider : ProjectTaskProvider {
         val cacheKey = project.root.absolutePath
 
         // Check if this project was recently synced and clear cache if so
-        val projectPath = project.root.absolutePath
-        if (syncedProjects.contains(projectPath)) {
+        if (syncedProjects.remove(cacheKey)) {
             taskCache.remove(cacheKey)
-            syncedProjects.remove(projectPath)
         }
 
         // Return cached tasks if available
@@ -447,6 +672,14 @@ class MavenProjectTaskProvider : ProjectTaskProvider {
     }
 
     /**
+     * Clear all cached task entries and pending sync markers.
+     */
+    fun clearAll() {
+        taskCache.clear()
+        syncedProjects.clear()
+    }
+
+    /**
      * Mark a project as synced, which will trigger cache invalidation
      * on the next tasks() call.
      */
@@ -460,16 +693,27 @@ class MavenProjectTaskProvider : ProjectTaskProvider {
     fun onSyncCompleted(projectRoot: File) {
         clearCache(projectRoot)
     }
+}
 
-    companion object {
-        // Singleton instance for easy access from other parts of the plugin
-        @Volatile
-        private var instance: MavenProjectTaskProvider? = null
+private object MavenRunConfigurationProvider : RunConfigurationProvider {
+    override val id = "org.cosmicide.plugins.maven.runConfigurations"
+    override val displayName = "Maven Run Configurations"
+    override val description = "Runnable Java entry points detected across Maven modules"
 
-        fun getInstance(): MavenProjectTaskProvider {
-            return instance ?: synchronized(this) {
-                instance ?: MavenProjectTaskProvider().also { instance = it }
-            }
+    override fun supports(project: Project): Boolean =
+        MavenProjectTypeProvider.supports(project.root)
+
+    override suspend fun configurations(project: Project): List<RunConfiguration> {
+        if (!supports(project)) return emptyList()
+        return mavenRunTargets(project.root).map { target ->
+            RunConfiguration(
+                id = "$id.${target.commandId}",
+                name = "Maven: ${target.label}",
+                command = target.command,
+                workingDirectory = project.root,
+                description = "Build and run ${target.mainClass}",
+                supportsDebug = true
+            )
         }
     }
 }
@@ -942,3 +1186,122 @@ private const val CUSTOM_MAVEN_GOALS_COMMAND =
     "printf 'Maven goals and options: '; IFS= read -r goals; " +
             "if [ -z \"\$goals\" ]; then echo 'No goals entered.'; " +
             "else set -f; mvn \$goals; fi"
+
+private fun mavenConfiguredArgs(context: PluginContext, baseArgs: List<String>): List<String> =
+    buildList {
+        addAll(baseArgs)
+        if (context.settings.getBoolean("offlineMode", false) && "-o" !in baseArgs) add("-o")
+        if (context.settings.getBoolean(
+                "skipTests",
+                false
+            ) && "package" in baseArgs
+        ) add("-DskipTests")
+        val threads = context.settings.getInt("threads", 1)
+        if (threads > 1) {
+            add("-T")
+            add(threads.toString())
+        }
+        if (context.settings.getBoolean("debugOutput", false) && "-X" !in baseArgs) add("-X")
+    }
+
+private fun mavenRootArtifactId(projectRoot: File): String? {
+    val pom = projectRoot.resolve("pom.xml")
+    if (!pom.isFile) return null
+    val text = runCatching { pom.readText() }.getOrDefault("")
+    val withoutParent =
+        text.replace(Regex("""<parent\b[^>]*>.*?</parent>""", RegexOption.DOT_MATCHES_ALL), "")
+    return MAVEN_ARTIFACT_ID_REGEX.find(withoutParent)?.groupValues?.getOrNull(1)
+}
+
+private class MavenProjectActionProvider(
+    private val commands: CommandExecutionService
+) : ProjectActionProvider {
+    override val id = "org.cosmicide.plugins.maven.actions"
+    override val displayName = "Maven Actions"
+    override val description = "Clean, resolve dependencies, or verify Maven projects"
+
+    override fun actions(project: Project): List<ProjectAction> {
+        if (!MavenProjectTypeProvider.supports(project.root)) return emptyList()
+        return listOf(
+            ProjectAction("clean", "Maven: Clean", "Remove Maven target directory"),
+            ProjectAction(
+                "resolve",
+                "Maven: Resolve dependencies",
+                "Resolve and download Maven dependencies"
+            ),
+            ProjectAction("verify", "Maven: Verify", "Run compile, test, and verify lifecycle")
+        )
+    }
+
+    override suspend fun execute(
+        request: ProjectActionRequest,
+        reporter: OperationReporter
+    ): ProjectActionResult {
+        val args = when (request.actionId) {
+            "clean" -> listOf("clean")
+            "resolve" -> listOf("dependency:resolve", "dependency:go-offline")
+            "verify" -> listOf("verify")
+            else -> error("Unsupported Maven action: ${request.actionId}")
+        }
+        reporter.report(OperationUpdate("Running mvn ${args.joinToString(" ")}…\n"))
+        val result = commands.execute(
+            CommandRequest(
+                command = "mvn",
+                arguments = args,
+                workingDirectory = request.project.root
+            )
+        ) { chunk ->
+            reporter.report(OperationUpdate(chunk, kind = OperationMessageKind.OUTPUT))
+        }
+        check(result.successful) {
+            result.output.lineSequence().lastOrNull(String::isNotBlank)
+                ?: "Maven failed (${result.exitCode})"
+        }
+        return ProjectActionResult("Maven ${request.actionId} completed", refreshProject = true)
+    }
+}
+
+private object MavenCompletionProvider : CompletionProvider {
+    override val id = "org.cosmicide.plugins.maven.completions"
+    override val displayName = "Maven POM Snippets"
+    override val description = "Provides common pom.xml XML snippets"
+
+    override fun supports(context: EditorDocumentContext): Boolean =
+        context.file.name == "pom.xml"
+
+    override suspend fun provideCompletions(
+        context: EditorDocumentContext,
+        position: TextPosition,
+        prefix: String
+    ): List<CompletionItem> {
+        val items = listOf(
+            CompletionItem(
+                label = "dependency",
+                kind = CompletionItemKind.Snippet,
+                detail = "Maven dependency element",
+                insertText = "<dependency>\n    <groupId>com.example</groupId>\n    <artifactId>artifact</artifactId>\n    <version>1.0.0</version>\n</dependency>",
+                isSnippet = true
+            ),
+            CompletionItem(
+                label = "plugin",
+                kind = CompletionItemKind.Snippet,
+                detail = "Maven build plugin",
+                insertText = "<plugin>\n    <groupId>org.apache.maven.plugins</groupId>\n    <artifactId>maven-compiler-plugin</artifactId>\n    <version>3.14.1</version>\n</plugin>",
+                isSnippet = true
+            ),
+            CompletionItem(
+                label = "properties",
+                kind = CompletionItemKind.Snippet,
+                detail = "Maven properties block",
+                insertText = "<properties>\n    <maven.compiler.release>17</maven.compiler.release>\n    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>\n</properties>",
+                isSnippet = true
+            )
+        )
+        return if (prefix.isBlank()) items else items.filter {
+            it.label.startsWith(
+                prefix,
+                ignoreCase = true
+            )
+        }
+    }
+}

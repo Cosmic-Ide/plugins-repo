@@ -1,19 +1,46 @@
 {
+  "schemaVersion": 1,
   "id": "org.cosmicide.plugins.ant",
-  "name": "Ant Support",
-  "version": "1.0.0",
+  "name": "Apache Ant Build System",
+  "version": "1.1.0",
   "entryClass": "org.cosmicide.plugins.ant.AntPlugin",
-  "description": "Apache Ant project support with Java templates, target discovery, and integrated build actions.",
+  "description": "Apache Ant integration for Cosmic IDE with dynamic target discovery, project templates, and build toolbar actions.",
   "detailedDescription": "## Ant development\n\nCreate and maintain Apache Ant projects with automatic `build.xml` detection and integrated target workflows.\n\n### Features\n\n- Java application project template with `build.xml`\n- Automatic detection of projects containing `build.xml`\n- Build, test, and clean toolbar actions\n- Dynamic discovery of targets from the Ant project\n\n### Setup\n\nAfter installation, run **Install Ant** once. Java and Apache Ant are installed through SDKMAN.",
   "author": "Cosmic IDE",
   "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/ant-support",
   "classPath": [
     "plugin.apk"
   ],
+  "compatibility": {
+    "pluginApi": {
+      "minInclusive": "1.1.0",
+      "maxExclusive": "2.0.0"
+    },
+    "ideApi": {
+      "minInclusive": "1.1.0",
+      "maxExclusive": "2.0.0"
+    }
+  },
+  "dependencies": [
+    {
+      "id": "org.cosmicide.plugins.java",
+      "minVersion": "1.0.0",
+      "optional": false
+    }
+  ],
   "capabilities": [
-    "project-type",
-    "project-creation",
-    "project-commands",
-    "project-tasks"
+    "project.type",
+    "project.create",
+    "project.actions",
+    "project.commands",
+    "project.tasks",
+    "project.run",
+    "editor.intelligence",
+    "commands.register",
+    "process.execute",
+    "terminal.open",
+    "ui.settings",
+    "ui.statusBar",
+    "ui.notifications"
   ]
 }

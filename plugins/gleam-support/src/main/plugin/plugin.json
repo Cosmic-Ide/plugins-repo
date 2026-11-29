@@ -1,19 +1,41 @@
 {
+  "schemaVersion": 1,
   "id": "org.cosmicide.plugins.gleam",
-  "name": "Gleam Support",
+  "name": "Gleam Language Features",
   "version": "1.0.0",
   "entryClass": "org.cosmicide.plugins.gleam.GleamPlugin",
-  "description": "Gleam language support with project templates, package management, and build workflows.",
+  "description": "Type-safe Gleam language support with compiler integration, project templates, package management, and build tasks.",
   "detailedDescription": "## Gleam development\n\nCreate and maintain Gleam applications and libraries with language intelligence and integrated Gleam tooling.\n\n### Features\n\n- Completion, diagnostics, navigation, and inline assistance from **gleam lsp**\n- Automatic detection of projects containing `gleam.toml`\n- Project templates for Erlang and JavaScript targets\n- Actions for checking, compiling, running, testing, formatting, and dependency updates\n- Organized workflows for documentation, exports, fixes, and package publishing\n\n### Setup\n\nAfter installation, run **Install Gleam** once. Existing Gleam projects are recognized when you open their project directory.",
   "author": "Cosmic IDE",
   "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/gleam-support",
   "classPath": [
     "plugin.apk"
   ],
+  "compatibility": {
+    "pluginApi": {
+      "minInclusive": "1.1.0",
+      "maxExclusive": "2.0.0"
+    },
+    "ideApi": {
+      "minInclusive": "1.1.0",
+      "maxExclusive": "2.0.0"
+    }
+  },
   "capabilities": [
-    "language-server",
-    "project-type",
-    "project-creation",
-    "project-commands"
+    "editor.lsp",
+    "editor.language",
+    "editor.formatter",
+    "project.type",
+    "project.create",
+    "project.actions",
+    "project.commands",
+    "project.tasks",
+    "project.run",
+    "commands.register",
+    "terminal.open",
+    "ui.settings",
+    "ui.statusBar",
+    "ui.notifications",
+    "process.execute"
   ]
 }

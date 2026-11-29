@@ -64,7 +64,7 @@ The Cosmic IDE plugins provide support for the following languages:
 On its first install, Cosmic offers to open an interactive terminal running:
 
 ```sh
-pacman -S --needed rust rust-analyzer gcc
+pacman -Sy --needed rust rust-analyzer gcc
 ```
 
 The package command runs only after the user confirms the terminal handoff.

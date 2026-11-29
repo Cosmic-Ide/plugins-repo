@@ -1,18 +1,45 @@
 {
+  "schemaVersion": 1,
   "id": "org.cosmicide.plugins.cmake",
-  "name": "CMake Support",
-  "version": "1.0.0",
+  "name": "CMake Build System",
+  "version": "1.1.0",
   "entryClass": "org.cosmicide.plugins.cmake.CMakePlugin",
-  "description": "CMake project support with C and C++ templates, configuration, build, test, and install actions.",
+  "description": "First-class CMake project management with C/C++ scaffolding, configure, build, test, and install workflow integration.",
   "detailedDescription": "## CMake development\n\nCreate, build, and run C or C++ projects with integrated CMake and Make workflows.\n\n### Features\n\n- Automatic detection of projects containing `CMakeLists.txt`\n- C and C++ executable or library starter projects\n- Debug and release configuration with exported `compile_commands.json`\n- Toolbar build-and-run actions for declared executable targets\n- Commands for configuring, building, testing, installing, and cleaning projects\n- Generated Makefiles through CMake's Unix Makefiles generator\n\n### Setup\n\nAfter installation, run **Install CMake tools** once. Install Clangd Support separately for C-family code intelligence.",
   "author": "Cosmic IDE",
   "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/cmake-support",
   "classPath": [
     "plugin.apk"
   ],
+  "compatibility": {
+    "pluginApi": {
+      "minInclusive": "1.1.0",
+      "maxExclusive": "2.0.0"
+    },
+    "ideApi": {
+      "minInclusive": "1.1.0",
+      "maxExclusive": "2.0.0"
+    }
+  },
+  "dependencies": [
+    {
+      "id": "org.cosmicide.plugins.clangd",
+      "minVersion": "1.0.0",
+      "optional": true
+    }
+  ],
   "capabilities": [
-    "project-type",
-    "project-creation",
-    "project-commands"
+    "project.type",
+    "project.create",
+    "project.actions",
+    "project.commands",
+    "project.tasks",
+    "project.run",
+    "editor.intelligence",
+    "commands.register",
+    "terminal.open",
+    "ui.settings",
+    "ui.statusBar",
+    "ui.notifications"
   ]
 }

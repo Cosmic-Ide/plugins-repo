@@ -55,18 +55,42 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.cosmicide.command.IdeCommand
+import org.cosmicide.command.registerCommands
 import org.cosmicide.plugin.api.CosmicPlugin
 import org.cosmicide.plugin.api.PluginContext
 import org.cosmicide.plugin.api.PluginSetupAction
+import org.cosmicide.plugin.api.isPluginActive
+import org.cosmicide.plugin.api.launch
 import org.cosmicide.plugin.api.plugin
 import org.cosmicide.plugin.api.register
 import org.cosmicide.project.CommandExecutionService
 import org.cosmicide.project.CommandRequest
 import org.cosmicide.project.IdeServices
+import org.cosmicide.project.OperationMessageKind
+import org.cosmicide.project.OperationReporter
+import org.cosmicide.project.OperationUpdate
+import org.cosmicide.project.Project
+import org.cosmicide.project.ProjectAction
+import org.cosmicide.project.ProjectActionProvider
+import org.cosmicide.project.ProjectActionRequest
+import org.cosmicide.project.ProjectActionResult
+import org.cosmicide.project.ProjectExtensionPoints
+import org.cosmicide.project.ProjectTask
+import org.cosmicide.project.ProjectTaskProvider
+import org.cosmicide.ui.LocalPluginScreenScope
+import org.cosmicide.ui.NotificationSeverity
+import org.cosmicide.ui.QuickPickItem
 import org.cosmicide.ui.SettingsUiProvider
+import org.cosmicide.ui.StatusBarAlignment
+import org.cosmicide.ui.StatusBarItem
+import org.cosmicide.ui.StatusBarTone
 import org.cosmicide.ui.UiExtensionPoints
+import org.cosmicide.ui.UserInteractionService
+import org.cosmicide.ui.registerStatusBarItem
 import java.io.File
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -85,13 +109,210 @@ class AndroidPlugin : CosmicPlugin by plugin(
         val commandService = context.services.require(IdeServices.COMMAND_EXECUTION)
         context.register(
             point = UiExtensionPoints.SETTINGS_UI,
-            extension = AndroidSettingsUiProvider(commandService)
+            extension = AndroidSettingsUiProvider(
+                commands = commandService,
+                userInteraction = { context.services.get(IdeServices.USER_INTERACTION) }
+            )
         )
+        context.register(
+            point = ProjectExtensionPoints.ACTION_PROVIDER,
+            extension = AndroidProjectActionProvider(commandService),
+            priority = 340
+        )
+        context.register(
+            point = ProjectExtensionPoints.TASK_PROVIDER,
+            extension = AndroidProjectTaskProvider,
+            priority = 340
+        )
+        context.registerStatusBarItem(
+            id = "org.cosmicide.plugins.android.statusBar",
+            displayName = "Android SDK Status"
+        ) { statusContext ->
+            val project = statusContext.project
+            if (!isAndroidProject(project.root)) return@registerStatusBarItem flowOf(null)
+            val sdkReady = isAndroidSdkInstalled()
+            flowOf(
+                StatusBarItem(
+                    id = "android.sdk",
+                    text = if (sdkReady) "Android SDK ✓" else "Android SDK Missing",
+                    icon = "build",
+                    tooltip = if (sdkReady) "Android SDK installed — tap for Android tools" else "Android SDK not found — tap to configure",
+                    alignment = StatusBarAlignment.END,
+                    priority = 145,
+                    tone = if (sdkReady) StatusBarTone.SUCCESS else StatusBarTone.WARNING,
+                    onClick = {
+                        context.launch {
+                            val ui =
+                                context.services.get(IdeServices.USER_INTERACTION) ?: return@launch
+                            val picked = ui.showQuickPick(
+                                title = "Android SDK Tools",
+                                items = listOf(
+                                    QuickPickItem(
+                                        "localProps",
+                                        "Write local.properties",
+                                        "Set sdk.dir in project root"
+                                    ),
+                                    QuickPickItem(
+                                        "syncEnv",
+                                        "Sync SDK Environment",
+                                        "Export ANDROID_HOME to shell profiles"
+                                    ),
+                                    QuickPickItem(
+                                        "adbDevices",
+                                        "List ADB Devices",
+                                        "Run adb devices in terminal"
+                                    )
+                                ),
+                                placeholder = "Select an Android action…"
+                            ) ?: return@launch
+                            when (picked.id) {
+                                "localProps" -> {
+                                    val sdkDir = resolveAndroidSdkDir()
+                                    project.root.resolve("local.properties")
+                                        .writeText("sdk.dir=${sdkDir.absolutePath}\n")
+                                    ui.notify(
+                                        "Wrote local.properties (${sdkDir.absolutePath})",
+                                        NotificationSeverity.SUCCESS
+                                    )
+                                }
+
+                                "syncEnv" -> {
+                                    val res = withContext(Dispatchers.IO) {
+                                        syncAndroidShellEnvironment(commandService)
+                                    }
+                                    ui.notify(
+                                        if (res?.successful == true) "Android SDK environment synced" else "Sync failed",
+                                        if (res?.successful == true) NotificationSeverity.SUCCESS else NotificationSeverity.ERROR
+                                    )
+                                }
+
+                                "adbDevices" -> {
+                                    context.services.get(IdeServices.TERMINAL)?.openTerminal(
+                                        title = "ADB Devices",
+                                        workingDirectory = project.root,
+                                        command = "adb",
+                                        arguments = listOf("devices")
+                                    )
+                                }
+                            }
+                        }
+                    }
+                )
+            )
+        }
+        context.registerCommands(
+            id = "org.cosmicide.plugins.android.ideCommands",
+            displayName = "Android SDK Commands",
+            description = "Command Palette actions for Android SDK management"
+        ) {
+            listOf(
+                IdeCommand(
+                    id = "org.cosmicide.plugins.android.cmd.writeLocalProperties",
+                    title = "Android: Write local.properties",
+                    category = "Android",
+                    description = "Write sdk.dir to the active project's local.properties",
+                    isEnabled = { ctx -> ctx.project?.let { isAndroidProject(it.root) } == true },
+                    execute = { ctx ->
+                        val project = ctx.project ?: return@IdeCommand
+                        val sdkDir = resolveAndroidSdkDir()
+                        project.root.resolve("local.properties")
+                            .writeText("sdk.dir=${sdkDir.absolutePath}\n")
+                        context.services.get(IdeServices.USER_INTERACTION)?.notify(
+                            "Updated local.properties -> ${sdkDir.absolutePath}",
+                            NotificationSeverity.SUCCESS
+                        )
+                    }
+                ),
+                IdeCommand(
+                    id = "org.cosmicide.plugins.android.cmd.installSdk",
+                    title = "Android: Install SDK",
+                    category = "Android",
+                    description = "Install Android Command Line Tools and Build Tools in a terminal",
+                    execute = { cmdContext ->
+                        val terminal = context.services.get(IdeServices.TERMINAL)
+                        val ui = context.services.get(IdeServices.USER_INTERACTION)
+                        val workDir = cmdContext.project?.root ?: File("/")
+                        val opened = terminal?.openTerminal(
+                            title = "Install Android SDK",
+                            workingDirectory = workDir,
+                            command = "bash",
+                            arguments = listOf("-c", INSTALL_COMMAND)
+                        ) == true
+                        if (opened) {
+                            ui?.notify(
+                                "Started Android SDK installation in terminal",
+                                NotificationSeverity.INFO
+                            )
+                        } else {
+                            ui?.notify(
+                                "Terminal service unavailable for Android SDK installation",
+                                NotificationSeverity.WARNING
+                            )
+                        }
+                    }
+                ),
+                IdeCommand(
+                    id = "org.cosmicide.plugins.android.cmd.syncEnv",
+                    title = "Android: Sync SDK Environment",
+                    category = "Android",
+                    description = "Ensure shell profiles export ANDROID_HOME and SDK PATH",
+                    execute = {
+                        val ui = context.services.get(IdeServices.USER_INTERACTION)
+                        val result = withContext(Dispatchers.IO) {
+                            syncAndroidShellEnvironment(commandService)
+                        }
+                        if (result?.successful == true) {
+                            ui?.notify(
+                                "Android SDK environment synced",
+                                NotificationSeverity.SUCCESS
+                            )
+                        } else {
+                            ui?.notify(
+                                "Failed to sync Android SDK environment",
+                                NotificationSeverity.ERROR
+                            )
+                        }
+                    }
+                )
+            )
+        }
+
+        // Ensure shell profiles (.bashrc, .profile, .bash_profile) export ANDROID_HOME and PATH
+        context.launch {
+            withContext(Dispatchers.IO) {
+                syncAndroidShellEnvironment(commandService)
+            }
+        }
+
+        val javaActive = context.isPluginActive("org.cosmicide.plugins.java")
+        context.logger.info("Android SDK support registered (Java Support: ${if (javaActive) "active" else "configured"})")
     }
 }
 
-private class AndroidSettingsUiProvider(private val commands: CommandExecutionService) :
-    SettingsUiProvider {
+private suspend fun syncAndroidShellEnvironment(commandService: CommandExecutionService) =
+    runCatching {
+        val syncEnvScript = """
+        for rc in "${'$'}HOME/.bashrc" "${'$'}HOME/.profile" "${'$'}HOME/.bash_profile"; do
+            touch "${'$'}rc"
+            if ! grep -q "ANDROID_HOME" "${'$'}rc" 2>/dev/null; then
+                echo 'export ANDROID_HOME=${'$'}HOME/Android/sdk' >> "${'$'}rc"
+                echo 'export PATH=${'$'}PATH:${'$'}ANDROID_HOME/cmdline-tools/latest/bin:${'$'}ANDROID_HOME/platform-tools' >> "${'$'}rc"
+            fi
+        done
+    """.trimIndent()
+        commandService.execute(
+            CommandRequest(
+                command = "bash",
+                arguments = listOf("-c", syncEnvScript),
+                workingDirectory = File("/")
+            )
+        )
+    }.getOrNull()
+
+private class AndroidSettingsUiProvider(
+    private val commands: CommandExecutionService,
+    private val userInteraction: () -> UserInteractionService?
+) : SettingsUiProvider {
     override val id: String = "org.cosmicide.plugins.android.settings"
     override val label: String = "Android SDK"
 
@@ -106,6 +327,7 @@ private class AndroidSettingsUiProvider(private val commands: CommandExecutionSe
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable
     override fun Content() {
+        val screenScope = LocalPluginScreenScope.current
         val backDispatcher = LocalOnBackPressedDispatcherOwner.current?.onBackPressedDispatcher
         val context = LocalContext.current
         val scope = rememberCoroutineScope()
@@ -152,7 +374,13 @@ private class AndroidSettingsUiProvider(private val commands: CommandExecutionSe
                 TopAppBar(
                     title = { Text(label) },
                     navigationIcon = {
-                        IconButton(onClick = { backDispatcher?.onBackPressed() }) {
+                        IconButton(onClick = {
+                            if (screenScope != null) {
+                                screenScope.navigateBack()
+                            } else {
+                                backDispatcher?.onBackPressed()
+                            }
+                        }) {
                             Icon(
                                 imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                                 contentDescription = "Back"
@@ -347,8 +575,16 @@ private class AndroidSettingsUiProvider(private val commands: CommandExecutionSe
 
         if (result.exitCode == 0) {
             log("Android SDK installation completed successfully.")
+            userInteraction()?.notify(
+                "Android SDK installed successfully",
+                NotificationSeverity.SUCCESS
+            )
         } else {
             log("Android SDK installation failed with exit code ${result.exitCode}")
+            userInteraction()?.notify(
+                "Android SDK installation failed (exit code ${result.exitCode})",
+                NotificationSeverity.ERROR
+            )
         }
     }
 
@@ -677,13 +913,16 @@ unzip -q "${TMP_DIR}/cmdline-tools.zip" -d "${TMP_DIR}/android-sdk-tools"
 mkdir -p "${SDK_DIR}/cmdline-tools/latest"
 cp -r "${TMP_DIR}/android-sdk-tools/cmdline-tools"/* "${SDK_DIR}/cmdline-tools/latest/"
 
-grep -q "ANDROID_HOME" "$HOME/.bash_profile" 2>/dev/null || {
-    echo 'export ANDROID_HOME=$HOME/Android/sdk' >> "$HOME/.bash_profile"
-    echo 'export PATH=$PATH:$ANDROID_HOME/cmdline-tools/latest/bin' >> "$HOME/.bash_profile"
-}
+for rc in "$HOME/.bashrc" "$HOME/.profile" "$HOME/.bash_profile"; do
+    touch "$rc"
+    if ! grep -q "ANDROID_HOME" "$rc" 2>/dev/null; then
+        echo 'export ANDROID_HOME=$HOME/Android/sdk' >> "$rc"
+        echo 'export PATH=$PATH:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools' >> "$rc"
+    fi
+done
 
 export ANDROID_HOME="${SDK_DIR}"
-export PATH="$PATH:${ANDROID_HOME}/cmdline-tools/latest/bin"
+export PATH="$PATH:${ANDROID_HOME}/cmdline-tools/latest/bin:${ANDROID_HOME}/platform-tools"
 
 curl -fsSL https://raw.githubusercontent.com/Commit451/android-arm-build-tools/main/install.sh -o "${ANDROID_HOME}/install.sh"
 chmod +x "${ANDROID_HOME}/install.sh"
@@ -697,3 +936,105 @@ mkdir -p "$HOME/.gradle"
 sed -i '/^android\.aapt2FromMavenOverride=/d' "$HOME/.gradle/gradle.properties" 2>/dev/null || true
 echo "android.aapt2FromMavenOverride=${ANDROID_HOME}/build-tools/37.0.0/aapt2" >> "$HOME/.gradle/gradle.properties"
 """.trimIndent()
+
+private fun isAndroidProject(root: File): Boolean {
+    if (root.resolve("app/src/main/AndroidManifest.xml").isFile ||
+        root.resolve("src/main/AndroidManifest.xml").isFile
+    ) {
+        return true
+    }
+    return listOf(
+        "app/build.gradle.kts",
+        "app/build.gradle",
+        "build.gradle.kts",
+        "build.gradle"
+    ).any { rel ->
+        val f = root.resolve(rel)
+        f.isFile && runCatching { f.readText().contains("com.android.") }.getOrDefault(false)
+    }
+}
+
+private fun resolveAndroidSdkDir(): File {
+    val envHome = System.getenv("ANDROID_HOME")?.takeIf { it.isNotBlank() }
+    if (envHome != null) return File(envHome)
+    val userHome = System.getenv("HOME")?.takeIf { it.isNotBlank() } ?: "/root"
+    return File(userHome, "Android/sdk")
+}
+
+private fun isAndroidSdkInstalled(): Boolean {
+    val sdk = resolveAndroidSdkDir()
+    return sdk.resolve("cmdline-tools").isDirectory || sdk.resolve("build-tools").isDirectory
+}
+
+private class AndroidProjectActionProvider(
+    private val commands: CommandExecutionService
+) : ProjectActionProvider {
+    override val id = "org.cosmicide.plugins.android.actions"
+    override val displayName = "Android SDK Actions"
+
+    override fun actions(project: Project): List<ProjectAction> {
+        if (!isAndroidProject(project.root)) return emptyList()
+        return listOf(
+            ProjectAction(
+                "localProps",
+                "Android: Write local.properties",
+                "Configure sdk.dir in local.properties"
+            ),
+            ProjectAction(
+                "syncEnv",
+                "Android: Sync SDK Environment",
+                "Export ANDROID_HOME to shell profiles"
+            )
+        )
+    }
+
+    override suspend fun execute(
+        request: ProjectActionRequest,
+        reporter: OperationReporter
+    ): ProjectActionResult {
+        return when (request.actionId) {
+            "localProps" -> {
+                val sdkDir = resolveAndroidSdkDir()
+                request.project.root.resolve("local.properties")
+                    .writeText("sdk.dir=${sdkDir.absolutePath}\n")
+                ProjectActionResult(
+                    "Wrote local.properties (${sdkDir.absolutePath})",
+                    refreshProject = true
+                )
+            }
+
+            "syncEnv" -> {
+                reporter.report(OperationUpdate("Syncing Android SDK environment…\n"))
+                val res = syncAndroidShellEnvironment(commands)
+                check(res?.successful == true) { "Failed to sync Android SDK environment" }
+                ProjectActionResult("Android SDK environment synced")
+            }
+
+            else -> error("Unsupported Android action: ${request.actionId}")
+        }
+    }
+}
+
+private object AndroidProjectTaskProvider : ProjectTaskProvider {
+    override val id = "org.cosmicide.plugins.android.tasks"
+    override val displayName = "Android SDK & ADB Tasks"
+
+    override fun supports(project: Project): Boolean = isAndroidProject(project.root)
+
+    override suspend fun tasks(project: Project): List<ProjectTask> = listOf(
+        ProjectTask(
+            "$id.adbDevices",
+            "adb devices",
+            "adb devices",
+            "List connected Android devices",
+            "Android"
+        ),
+        ProjectTask(
+            "$id.sdkList",
+            "sdkmanager --list_installed",
+            "sdkmanager --list_installed",
+            "List installed Android SDK packages",
+            "Android"
+        )
+    )
+}

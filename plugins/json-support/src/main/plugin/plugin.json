@@ -1,16 +1,37 @@
 {
+  "schemaVersion": 1,
   "id": "org.cosmicide.plugins.json",
-  "name": "JSON Support",
+  "name": "JSON & Schema Tools",
   "version": "1.0.0",
   "entryClass": "org.cosmicide.plugins.json.JSONPlugin",
-  "description": "JSON and JSONC language support with validation, schemas, completion, and formatting.",
+  "description": "JSON and JSONC editing with schema-driven auto-completion, real-time validation, structure folding, and formatting.",
   "detailedDescription": "## JSON language support\n\nEdit JSON and JSONC configuration files with real-time validation, auto-completion, schema validation, and formatting powered by **vscode-json-languageserver**.\n\n### Features\n\n- Auto-completion for properties and values\n- Syntax validation and error diagnostics\n- Document formatting and folding ranges\n- Support for standard JSON, JSONC (with comments), and JSON5",
   "author": "Cosmic IDE",
   "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/json-support",
   "classPath": [
     "plugin.apk"
   ],
+  "compatibility": {
+    "pluginApi": {
+      "minInclusive": "1.1.0",
+      "maxExclusive": "2.0.0"
+    },
+    "ideApi": {
+      "minInclusive": "1.1.0",
+      "maxExclusive": "2.0.0"
+    }
+  },
   "capabilities": [
-    "language-server"
+    "editor.lsp",
+    "editor.formatter",
+    "editor.intelligence",
+    "editor.action",
+    "commands.register",
+    "workspace.read",
+    "workspace.write",
+    "terminal.open",
+    "ui.settings",
+    "ui.statusBar",
+    "ui.notifications"
   ]
 }

@@ -3,7 +3,7 @@ plugins {
 }
 
 android {
-    namespace = "org.cosmicide.plugins.rust"
+    namespace = "org.cosmicide.plugins.java"
     compileSdk {
         version = release(37) {
             minorApiLevel = 2

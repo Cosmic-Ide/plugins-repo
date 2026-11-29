@@ -1,3 +1,4 @@
+import com.android.build.api.dsl.ApplicationExtension
 import org.cosmicide.buildlogic.CosmicPluginPackagingPlugin
 
 plugins {
@@ -10,5 +11,14 @@ plugins {
 subprojects {
     if (path.startsWith(":plugins:")) {
         apply<CosmicPluginPackagingPlugin>()
+        pluginManager.withPlugin("com.android.application") {
+            afterEvaluate {
+                extensions.configure<ApplicationExtension> {
+                    buildTypes.named("release") {
+                        proguardFile(rootProject.layout.projectDirectory.file("proguard-common.pro").asFile)
+                    }
+                }
+            }
+        }
     }
 }

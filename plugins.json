@@ -1,233 +1,289 @@
 [
   {
     "id": "org.cosmicide.plugins.zig",
-    "name": "Zig Support",
+    "name": "Zig Language Tools (ZLS)",
     "version": "1.0.0",
     "author": "Cosmic IDE",
-    "description": "Zig language support with ZLS, executable project templates, and integrated build workflows.",
+    "description": "Zig development powered by ZLS (Zig Language Server) with build.zig automation, project scaffolding, and testing.",
     "detailedDescription": "## Zig development\n\nCreate and maintain Zig projects with code intelligence powered by **ZLS** and integrated Zig commands.\n\n### Features\n\n- Completion, diagnostics, navigation, and formatting from **ZLS**\n- Zig executable project template\n- Automatic detection of projects containing `build.zig`\n- Build, run, and test commands using the Zig build system\n\n### Setup\n\nAfter installation, run **Install Zig and ZLS** once.",
     "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/zig-support",
     "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/zig-support-1.0.0.zip",
-    "sha256": "d9dc862093f5c8869ac87a6952527d7169cc78f5fb7ddccc1266813d17c6f4fa"
+    "sha256": "98d8bee3b6fe43f36be4e6655e4699dd4777976b2d5ad30d0e6b29a087417c37"
   },
   {
     "id": "org.cosmicide.plugins.ant",
-    "name": "Ant Support",
-    "version": "1.0.0",
+    "name": "Apache Ant Build System",
+    "version": "1.1.0",
     "author": "Cosmic IDE",
-    "description": "Apache Ant project support with Java templates, target discovery, and integrated build actions.",
+    "description": "Apache Ant integration for Cosmic IDE with dynamic target discovery, project templates, and build toolbar actions.",
     "detailedDescription": "## Ant development\n\nCreate and maintain Apache Ant projects with automatic `build.xml` detection and integrated target workflows.\n\n### Features\n\n- Java application project template with `build.xml`\n- Automatic detection of projects containing `build.xml`\n- Build, test, and clean toolbar actions\n- Dynamic discovery of targets from the Ant project\n\n### Setup\n\nAfter installation, run **Install Ant** once. Java and Apache Ant are installed through SDKMAN.",
     "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/ant-support",
-    "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/ant-support-1.0.0.zip",
-    "sha256": "362ea76a544181505a19b5752783d4078e5710f2f90bdb73c5d75f0231e94bc0"
+    "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/ant-support-1.1.0.zip",
+    "sha256": "26ab73750ca89227d555d499bc191235b709bb725d625bd145486fbfef5e9904"
   },
   {
     "id": "org.cosmicide.plugins.web",
-    "name": "JavaScript & TypeScript Language Features",
+    "name": "Web, TypeScript & JavaScript Features",
     "version": "1.0.0",
     "author": "Cosmic IDE",
-    "description": "JavaScript and TypeScript language support powered by TypeScript Language Server.",
+    "description": "Modern JavaScript, TypeScript, HTML, and CSS editing powered by typescript-language-server with module resolution.",
     "detailedDescription": "## JavaScript & TypeScript language support\n\nEdit modern JavaScript and TypeScript projects with fast, IDE-quality language intelligence powered by **typescript-language-server**.\n\n### Features\n\n- Intelligent code completion\n- Real-time diagnostics and error reporting\n- Go to Definition, Find References, and Rename Symbol\n- Signature Help, Hover, and Inlay Hints\n- JSX and TSX support\n- JavaScript, TypeScript, React, and modern ECMAScript support\n\n### Supported Languages\n\n- JavaScript (.js, .mjs, .cjs)\n- JSX (.jsx)\n- TypeScript (.ts, .mts, .cts)\n- TSX (.tsx)\n\n### Setup\n\nAfter installing the plugin, run **Install Web related packages** to install Node.js, TypeScript, and the TypeScript Language Server.",
     "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/web-support",
     "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/web-support-1.0.0.zip",
-    "sha256": "5ea5701f44fd72f2fd8a8d0e2172bfbdec0c6f97787f3ba484227d2c9da83f41"
+    "sha256": "a706b7425996e632a70e49d27573b2d4d4eeedd745feb1f822d8e879be0d2c80"
   },
   {
     "id": "org.cosmicide.plugins.rust",
-    "name": "Rust Support",
+    "name": "Rust Language Intelligence (rust-analyzer)",
     "version": "1.0.0",
     "author": "Cosmic IDE",
-    "description": "Rust language support with rust-analyzer, Cargo project creation, and build workflows.",
+    "description": "High-precision Rust development powered by rust-analyzer with Cargo package management, build actions, and macro expansion.",
     "detailedDescription": "## Rust development\n\nBuild and maintain Cargo projects with rust-analyzer code intelligence and integrated Cargo workflows.\n\n### Features\n\n- Completion, diagnostics, navigation, refactoring, and inline assistance from **rust-analyzer**\n- Automatic detection of projects containing `Cargo.toml`\n- Binary and library project templates\n- Cargo actions for fetching dependencies, checking, building, running, and testing\n\n### Setup\n\nAfter installation, run **Install Rust toolchain** once. Existing Cargo projects are recognized when you open their project directory.",
     "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/rust-support",
     "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/rust-support-1.0.0.zip",
-    "sha256": "fba15cc68fd7babffee67f21503ec084cc3fce1fcb8fde58dd289d954888c967"
+    "sha256": "26e564afb7195c3253a150905fc25812afffc3cd5ff301956c4777786c3703fe"
   },
   {
     "id": "org.cosmicide.plugins.java",
-    "name": "Java Support",
+    "name": "Java Language Intelligence (JDT LS)",
     "version": "1.0.0",
     "author": "Cosmic IDE",
-    "description": "Java language support with Eclipse JDT LS, project navigation, and code assistance.",
+    "description": "Enterprise Java code intelligence powered by Eclipse JDT Language Server with project navigation, quick fixes, and formatting.",
     "detailedDescription": "## Java development\n\nBuild and maintain Java projects with code intelligence powered by Eclipse JDT Language Server.\n\n### Features\n\n- Completion, diagnostics, navigation, refactoring, code actions, and inline assistance from **Eclipse JDT LS**\n- Support for Java source files and common JVM project structures\n- Automatic integration with Gradle and Maven projects\n- Signature help, inlay hints, formatting, and import organization\n\n### Setup\n\nAfter installation, run **Install JDT LS** once. Java support becomes available when you open a project containing Java source files.",
     "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/java-support",
     "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/java-support-1.0.0.zip",
-    "sha256": "8292d9e83d324249d9bbf8214342a34fba05c44646be4488c28e438c6738a04d"
+    "sha256": "7e626da5d5aa47cad2c4ca2bf9e29cf7b08c33a541c9ff4691a0ee0054a5ef2c"
   },
   {
     "id": "org.cosmicide.plugins.gleam",
-    "name": "Gleam Support",
+    "name": "Gleam Language Features",
     "version": "1.0.0",
     "author": "Cosmic IDE",
-    "description": "Gleam language support with project templates, package management, and build workflows.",
+    "description": "Type-safe Gleam language support with compiler integration, project templates, package management, and build tasks.",
     "detailedDescription": "## Gleam development\n\nCreate and maintain Gleam applications and libraries with language intelligence and integrated Gleam tooling.\n\n### Features\n\n- Completion, diagnostics, navigation, and inline assistance from **gleam lsp**\n- Automatic detection of projects containing `gleam.toml`\n- Project templates for Erlang and JavaScript targets\n- Actions for checking, compiling, running, testing, formatting, and dependency updates\n- Organized workflows for documentation, exports, fixes, and package publishing\n\n### Setup\n\nAfter installation, run **Install Gleam** once. Existing Gleam projects are recognized when you open their project directory.",
     "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/gleam-support",
     "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/gleam-support-1.0.0.zip",
-    "sha256": "f5460456c7dffb72fe8c41499e008c49d3878d26a582a9a628d8306891b5c81b"
+    "sha256": "72336938fbfca13c1d014b26bd92f070c943e285308c390bbbc54cc330629eba"
   },
   {
     "id": "org.cosmicide.plugins.go",
-    "name": "Go Support",
+    "name": "Go Language Intelligence (gopls)",
     "version": "1.0.0",
     "author": "Cosmic IDE",
-    "description": "Go language support with gopls, project templates, and integrated Go workflows.",
+    "description": "Official Go language features powered by gopls with module management, test runner, code navigation, and formatting.",
     "detailedDescription": "## Go language support\n\nDevelop Go applications and libraries with gopls-powered code intelligence and integrated module workflows.\n\n### Features\n\n- Completion, diagnostics, navigation, formatting, and refactoring from **gopls**\n- Syntax highlighting for Go source files\n- Application and library project templates\n- Automatic detection of `go.mod` modules and `go.work` workspaces\n- Build, run, test, format, vet, and dependency commands\n\n### Setup\n\nRun **Install Go and gopls** to install the Go toolchain and language server. Open a directory containing `go.mod` or `go.work` to activate project support.",
     "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/go-support",
     "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/go-support-1.0.0.zip",
-    "sha256": "c50d38e34efe3de17e6e9f3aa12db4227cec1e6e09604b7eb09600b2028b8f1c"
+    "sha256": "8cf64e17822ef22d75de3b55c60d269bbd9ff229986f83313bdf1f66b6b33cad"
   },
   {
     "id": "org.cosmicide.plugins.gradle",
-    "name": "Gradle Support",
-    "version": "1.0.0",
+    "name": "Gradle Build Automation",
+    "version": "1.1.0",
     "author": "Cosmic IDE",
-    "description": "Gradle project support with templates, build lifecycle actions, task discovery, and run configurations.",
+    "description": "Full-featured Gradle build lifecycle integration with task picker, multi-project navigation, and run configurations.",
     "detailedDescription": "## Gradle development\n\nCreate and maintain Gradle builds with integrated lifecycle, dependency, and custom task workflows.\n\n### Features\n\n- Automatic detection of projects containing Gradle wrapper or build files\n- Java, Kotlin, Groovy, and Scala project templates\n- Toolbar run actions for detected entry points\n- Common build, test, and run commands\n- A searchable Gradle task picker with all available tasks\n- Support for both Gradle wrapper (./gradlew) and system Gradle\n\n### Setup\n\nAfter installation, run **Install Gradle** once. Gradle projects are recognized when you open a directory containing `gradlew`, `build.gradle`, or `build.gradle.kts`. Uses Cosmic IDE's selected JDK.",
     "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/gradle-support",
-    "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/gradle-support-1.0.0.zip",
-    "sha256": "3f31bdb25a4048a340e199fe49b4121a46ddc1df05606e7a2fec505a9d7151ec"
+    "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/gradle-support-1.1.0.zip",
+    "sha256": "3f2ceaa1a8361b2d9f8cc10939fe2c7ca730f2724628da9b99ee2a4b41194e4a"
   },
   {
     "id": "org.cosmicide.plugins.lua",
-    "name": "Lua Support",
+    "name": "Lua & LuaRocks Support",
     "version": "1.0.0",
     "author": "Cosmic IDE",
-    "description": "Lua language support with LuaLS, project templates, formatting, linting, and LuaRocks integration.",
+    "description": "Lua development powered by LuaLS with LuaRocks package manager integration, project templates, diagnostics, and linting.",
     "detailedDescription": "## Lua development\n\nDevelop Lua applications and modules with LuaLS intelligence and a practical set of quality tools.\n\n### Features\n\n- Completion, diagnostics, navigation, annotations, and formatting from **LuaLS**\n- TextMate syntax highlighting for `.lua` files\n- Application and module project templates with LuaLS and StyLua configuration\n- Actions for running code, opening a REPL, checking syntax, formatting, and linting\n- LuaRocks dependency inspection\n\n### Setup\n\nAfter installation, run **Install Lua tools** once. Projects with Lua source files or `.luarc.json` configuration are recognized automatically.",
     "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/lua-support",
     "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/lua-support-1.0.0.zip",
-    "sha256": "195cd3840940eb32f0addae2423d73ea87324e5ce40d56ad7ace3df4b87945dd"
+    "sha256": "2daeaa254aff3a22a87214818cb0b453f657644123a9331b2e22bb54abb320db"
   },
   {
     "id": "org.cosmicide.plugins.python",
-    "name": "Python Support",
+    "name": "Python Language Tools",
     "version": "1.0.0",
     "author": "Cosmic IDE",
-    "description": "Python language support with project environments, testing, formatting, linting, and packaging tools.",
+    "description": "Python development suite with virtual environment support, test runner, package tooling, code formatting, and linting.",
     "detailedDescription": "## Python development\n\nBuild Python applications and packages with language intelligence, isolated environments, and focused development workflows.\n\n### Features\n\n- Completion, diagnostics, navigation, hover information, and formatting from **python-lsp-server**\n- TextMate syntax highlighting for `.py` and `.pyi` files\n- Application and installable-package templates with an automatically created project-local `.venv`\n- Context-aware actions for running applications, testing with pytest, formatting and linting with Ruff, and building distributions\n- Dependency installation into the project virtual environment when requirements or package metadata are present\n\n### Setup\n\nAfter installation, run **Install Python tools** once. Existing Python projects are detected from common project files or Python source files.",
     "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/python-support",
     "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/python-support-1.0.0.zip",
-    "sha256": "b3bd60651db680a4de6e7dbb7ef6e78b62dfdd04dc4d59fcf5cf84c9eec51588"
+    "sha256": "4ac1c9962613089fcbd37ce8e1e5733c5fbd6bc874e3deafd6f4582635e12d71"
   },
   {
     "id": "org.cosmicide.plugins.clangd",
-    "name": "Clangd Support",
+    "name": "C/C++ Language Support (Clangd)",
     "version": "1.0.0",
     "author": "Cosmic IDE",
-    "description": "C-family language support powered by clangd, including C, C++, Objective-C, and CUDA.",
+    "description": "High-performance C, C++, Objective-C, and CUDA code intelligence powered by LLVM clangd compiler background analysis.",
     "detailedDescription": "## Clangd language support\n\nEdit C-family projects with fast, compiler-aware language intelligence from **clangd**.\n\n### Features\n\n- Completion, diagnostics, navigation, refactoring, signature help, and inlay hints\n- C, C++, Objective-C, Objective-C++, and CUDA source and header support\n- Background indexing and clang-tidy diagnostics\n- Automatic use of `compile_commands.json` supplied by CMake and other build systems\n\n### Setup\n\nAfter installation, run **Install Clang tools** once. For the most accurate results, configure your build to generate a `compile_commands.json` file.",
     "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/clangd-support",
     "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/clangd-support-1.0.0.zip",
-    "sha256": "d65b72168daf90d8ebe6abf5eb16558beade313077ebeb70e5711bd4505b96fd"
+    "sha256": "7d249a05617219e4191502ed01006cfc941ebf3336aa5b5fec9940e358038e48"
   },
   {
     "id": "org.cosmicide.plugins.cmake",
-    "name": "CMake Support",
-    "version": "1.0.0",
+    "name": "CMake Build System",
+    "version": "1.1.0",
     "author": "Cosmic IDE",
-    "description": "CMake project support with C and C++ templates, configuration, build, test, and install actions.",
+    "description": "First-class CMake project management with C/C++ scaffolding, configure, build, test, and install workflow integration.",
     "detailedDescription": "## CMake development\n\nCreate, build, and run C or C++ projects with integrated CMake and Make workflows.\n\n### Features\n\n- Automatic detection of projects containing `CMakeLists.txt`\n- C and C++ executable or library starter projects\n- Debug and release configuration with exported `compile_commands.json`\n- Toolbar build-and-run actions for declared executable targets\n- Commands for configuring, building, testing, installing, and cleaning projects\n- Generated Makefiles through CMake's Unix Makefiles generator\n\n### Setup\n\nAfter installation, run **Install CMake tools** once. Install Clangd Support separately for C-family code intelligence.",
     "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/cmake-support",
-    "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/cmake-support-1.0.0.zip",
-    "sha256": "eca39efcd0596c079afc2acea4bdf930b27e07472b2e05a0df9e9d30c12c7fc4"
+    "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/cmake-support-1.1.0.zip",
+    "sha256": "59432e4a9ab2bfa7f4d2ef0d0e385a3c894acf6f8a6ef10c0f8bc42621fb0a01"
   },
   {
     "id": "org.cosmicide.plugins.maven",
-    "name": "Maven Support",
-    "version": "1.0.0",
+    "name": "Apache Maven Build System",
+    "version": "1.1.0",
     "author": "Cosmic IDE",
-    "description": "Maven project support with Java templates, lifecycle actions, goal discovery, and dependency workflows.",
+    "description": "Maven build and dependency lifecycle manager with POM inspection, goal execution, and Java application templates.",
     "detailedDescription": "## Maven development\n\nCreate and maintain Maven builds with integrated lifecycle, dependency, plugin, and application workflows.\n\n### Features\n\n- Automatic detection of projects containing `pom.xml`\n- Apache Maven archetypes for Java quickstart, simple JAR, and web application projects\n- A curated multi-module application template\n- Toolbar run actions for detected Java entry points\n- Common resolve, build, test, and run commands\n- A searchable Maven task picker with lifecycle, dependency, documentation, detected plugin, and configured execution goals\n- An interactive **Custom goals…** task for arbitrary Maven goal combinations\n\n### Setup\n\nAfter installation, run **Install Maven** once. Maven uses Cosmic IDE's selected JDK and downloads archetypes and project dependencies through the repositories configured by the project and Maven settings.",
     "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/maven-support",
-    "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/maven-support-1.0.0.zip",
-    "sha256": "ba51309674000027c29a5bd0919ea06bf0a71a6bd982702d489131dbfaf6d7da"
+    "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/maven-support-1.1.0.zip",
+    "sha256": "9dbf43320d2a70c7865b5a1220d8128b4bacbdacc0156b014c508ebf9cbc4ccd"
   },
   {
     "id": "org.cosmicide.plugins.scala",
-    "name": "Scala Support",
+    "name": "Scala Language Tools (Metals)",
     "version": "1.0.0",
     "author": "Cosmic IDE",
-    "description": "Scala language support with Metals, sbt project templates, and integrated build tool workflows.",
+    "description": "Scala and sbt integration powered by Metals language server with code intelligence, worksheets, and build workflows.",
     "detailedDescription": "## Scala development\n\nDevelop Scala projects with Metals code intelligence and integrated build-system workflows.\n\n### Features\n\n- Completion, diagnostics, navigation, refactoring, signature help, and inlay hints from **Metals**\n- Scala 2 and Scala 3 syntax highlighting for `.scala`, `.sc`, `.sbt`, and `.mill` files\n- Automatic detection of sbt, Mill, Gradle, Maven, Scala CLI, and standard Scala source layouts\n- Scala 3 sbt application and library project templates\n- Build, run, test, dependency, console, and cleanup commands\n- Searchable tasks adapted to the detected Scala build tool\n\n### Setup\n\nAfter installation, run **Install Scala tools** once. This installs Metals, sbt, and Scala CLI with Coursier into Cosmic IDE's private toolchain.",
     "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/scala-support",
     "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/scala-support-1.0.0.zip",
-    "sha256": "c59015cfa67a278a5979d8db30252a676e29ab5dab4fa75d65277b6009c69d35"
+    "sha256": "bb1cd163c02412d89e42d1c56cfcacde07a34706ddf8ab8f1d027d4b5c820b05"
   },
   {
     "id": "org.cosmicide.plugins.md",
-    "name": "Markdown Support",
+    "name": "Markdown Language Tools",
     "version": "1.0.0",
     "author": "Cosmic IDE",
-    "description": "Markdown language support with diagnostics, navigation, link validation, and completion.",
+    "description": "Rich Markdown workspace tooling with real-time link validation, header navigation, document diagnostics, and completion.",
     "detailedDescription": "## Markdown language support\n\nEdit Markdown documents with real-time diagnostics, document symbols, workspace link validation, and smart auto-completion powered by **markdown-oxide**.\n\n### Features\n\n- Header and link completion\n- Workspace link checking\n- TextMate syntax highlighting\n- Document structure outlines",
     "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/md-support",
     "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/md-support-1.0.0.zip",
-    "sha256": "185911ba6b57657c37614512ab8c11ea19a0a7e24867dbcc83c19ba19a9e9a61"
+    "sha256": "3b2a9d7e8c30ed8c9557b12555df404957d1a0079bfbc47c22cb9c11cbf79196"
   },
   {
     "id": "org.cosmicide.plugins.json",
-    "name": "JSON Support",
+    "name": "JSON & Schema Tools",
     "version": "1.0.0",
     "author": "Cosmic IDE",
-    "description": "JSON and JSONC language support with validation, schemas, completion, and formatting.",
+    "description": "JSON and JSONC editing with schema-driven auto-completion, real-time validation, structure folding, and formatting.",
     "detailedDescription": "## JSON language support\n\nEdit JSON and JSONC configuration files with real-time validation, auto-completion, schema validation, and formatting powered by **vscode-json-languageserver**.\n\n### Features\n\n- Auto-completion for properties and values\n- Syntax validation and error diagnostics\n- Document formatting and folding ranges\n- Support for standard JSON, JSONC (with comments), and JSON5",
     "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/json-support",
     "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/json-support-1.0.0.zip",
-    "sha256": "84efefc2b3bea72dd7da94937a6fb479bf46b6d7d0828c7838c52dea64205cb1"
+    "sha256": "c86f15b53e18923c911b6105431a3a217e9319e90062af4d0382758c57287379"
   },
   {
     "id": "org.cosmicide.plugins.bun",
-    "name": "Bun Project Support",
+    "name": "Bun Runtime & Package Manager",
     "version": "1.0.0",
     "author": "Cosmic IDE",
-    "description": "Bun project support with scaffolding, dependency management, scripts, and test workflows.",
+    "description": "Ultra-fast Bun runtime integration with project scaffolding, dependency installation, npm script runner, and testing.",
     "detailedDescription": "## Bun Project Support\n\nProject lifecycle management using **Bun** for ultra-fast package management, scaffolding, and script execution.\n\n### Features\n\n- Bun project recognition (`package.json`, `bun.lock`, `bun.lockb`, `tsconfig.json`, `jsconfig.json`)\n- Project scaffolding via `bun create` (Vite, Next.js, React, Vue, Svelte, or custom commands)\n- Integrated Bun commands (`bun install`, `bun dev`, `bun run build`, `bun start`, `bun test`)\n\n### Setup\n\nRun **Install Bun** to install the runtime via the official install script and upgrade to canary.",
     "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/bun-support",
     "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/bun-support-1.0.0.zip",
-    "sha256": "6b348ea5e744e8fc0a34e096ca584ac1fb5ba22d1f14e383cc32af7ee2ba3b14"
+    "sha256": "4a7b63650d6c910839a93c80fba87786e74da56311f911f607a8ffae9a808216"
   },
   {
     "id": "org.cosmicide.plugins.vue",
-    "name": "Vue Language Features",
-    "version": "1.0.0",
+    "name": "Vue Single File Components (Volar)",
+    "version": "1.1.0",
     "author": "Cosmic IDE",
-    "description": "Vue language support for Single File Components powered by vue-language-server.",
+    "description": "Fast Vue 3 Single File Component (SFC) intelligence powered by vue-language-server with template & script diagnostics.",
     "detailedDescription": "## Vue Language Support\n\nEdit `.vue` Single File Components (SFC) with fast language intelligence powered by **vue-language-server**.\n\n### Features\n\n- Intelligent template and script code completion\n- Real-time diagnostics and syntax validation\n- Go to Definition, References, and Hover help\n- Signature Help and Inlay Hints\n\n### Supported Files\n\n- Vue Single File Components (`.vue`)\n\n### Setup\n\nRun **Install Vue Language Server** to install `vue-language-server` via pacman.",
     "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/vue-support",
-    "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/vue-support-1.0.0.zip",
-    "sha256": "96f10a9931a20516ae00e71861a65b5785fe7ebe6cf1479cee2ba515ca72c320"
+    "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/vue-support-1.1.0.zip",
+    "sha256": "46c142889ef7b745b154601d2f4831a9851d99a9055f948eede07b07cf022a8e"
   },
   {
     "id": "org.cosmicide.plugins.android",
-    "name": "Android Support",
-    "version": "1.0.0",
+    "name": "Android Development Tools",
+    "version": "1.1.0",
     "author": "Cosmic IDE",
-    "description": "Android SDK management with automated command-line tools and build-tools installation.",
+    "description": "Automated Android SDK and build-tools manager with command-line tools installation and project environment setup.",
     "detailedDescription": "## Android Support\n\nAndroid SDK management and build tools integration for Cosmic IDE.\n\n### Features\n\n- Android SDK status monitoring\n- Automated Android SDK and Build Tools installation\n\n### Setup\n\nRun **Install Android SDK** to download and install the Android Command Line Tools and Build Tools 37.0.0.",
     "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/android-support",
-    "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/android-support-1.0.0.zip",
-    "sha256": "25cbf96b1020065ffa0777b8a35e694632f5f91c7ff1f1d2fc005a473e4ac53b"
+    "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/android-support-1.1.0.zip",
+    "sha256": "00dca2c468eb80681cf7783d58860ea899ec59bc84ac53fafafc6d49c7d6cc5c"
   },
   {
     "id": "org.cosmicide.plugins.swift",
-    "name": "Swift Support",
+    "name": "Swift Language & SPM (SourceKit)",
     "version": "1.0.0",
     "author": "Cosmic IDE",
-    "description": "Swift language support with sourcekit-lsp, package management, and toolchain integration.",
+    "description": "Swift code intelligence powered by sourcekit-lsp with Swift Package Manager integration and toolchain management.",
     "detailedDescription": "## Swift development\n\nBuild and maintain Swift packages with sourcekit-lsp code intelligence, swiftly toolchain management, and integrated Swift Package Manager workflows.\n\n### Features\n\n- Completion, diagnostics, navigation, and refactoring from **sourcekit-lsp**\n- Automatic detection of projects containing `Package.swift`\n- Executable and library package project templates\n- Swift actions for building, running, testing, package updates, and cleaning\n\n### Setup\n\nAfter installation, run **Install Swift toolchain** once to install required system packages (including `libxml2-legacy` and `libncurses`) and configure Swift via Swiftly. Existing Swift packages are recognized when you open their project directory.",
     "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/swift-support",
     "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/swift-support-1.0.0.zip",
-    "sha256": "27bfc79827d725f824e1ca9662515c61013fe966ae31b4e54533de32cba3b638"
+    "sha256": "cecfdd3b5512524531b0f98ae5b52c8ccbb9c303cc17ca2865b40e913d655315"
   },
   {
     "id": "org.cosmicide.plugins.diff",
-    "name": "Diff Support",
+    "name": "Diff & Patch Visualizer",
     "version": "1.0.0",
     "author": "Cosmic IDE",
-    "description": "Diff and patch file support with syntax highlighting and GitHub-style previews.",
+    "description": "Side-by-side and unified git diff visualizer with syntax-highlighted code comparisons and GitHub-style previews.",
     "detailedDescription": "## Diff and patch support\n\nReview unified diff files with familiar syntax highlighting and a readable, GitHub-style side-by-side-inspired preview.\n\n### Features\n\n- TextMate syntax highlighting for `.diff` and `.patch` files\n- Additions, deletions, context, file headers, and hunk headers are visually distinguished\n- Scrollable preview with old and new line numbers\n- No external language server required",
     "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/diff-support",
     "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/diff-support-1.0.0.zip",
-    "sha256": "4dd18771b73916f5ecc50ff70a1eff6d7f9fb2ac09421dd73b0086db64b4e488"
+    "sha256": "b3c92b76377a7614127f53850b652df5ec10b58fe3c1a5a62aa40e81ed27de0d"
+  },
+  {
+    "id": "org.cosmicide.plugins.dart",
+    "name": "Dart Language Intelligence",
+    "version": "1.1.0",
+    "author": "Cosmic IDE",
+    "description": "Comprehensive Dart development support with Dart Analysis Server, pub package manager, and executable project templates.",
+    "detailedDescription": "## Dart development\n\nBuild and maintain Dart projects with code intelligence powered by the **Dart Analysis Server** and integrated Pub workflows.\n\n### Features\n\n- Completion, diagnostics, navigation, refactoring, and code actions from **dart analysis server**\n- Automatic detection of projects containing `pubspec.yaml`\n- Console, package, and CLI project templates\n- Pub actions for get, upgrade, outdated, run, test, and build\n\n### Setup\n\nAfter installation, run **Install Dart SDK** once. Existing Dart projects are recognized when you open their project directory.",
+    "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/dart-support",
+    "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/dart-support-1.1.0.zip",
+    "sha256": "77f2aa965623b348b0c7e613d509cbeb001100be0778ad44e8e058f8fb616290"
+  },
+  {
+    "id": "org.cosmicide.plugins.flutter",
+    "name": "Flutter Mobile & Multiplatform",
+    "version": "1.1.0",
+    "author": "Cosmic IDE",
+    "description": "Complete Flutter app development suite with SDK management, multiplatform project templates, and hot build workflows.",
+    "detailedDescription": "## Flutter development\n\nCreate and maintain Flutter apps with integrated Flutter tooling. Works best with **Dart Support** installed for full language intelligence.\n\n### Features\n\n- Automatic detection of projects containing `pubspec.yaml` with Flutter dependencies\n- Flutter app, module, and plugin project templates\n- Flutter actions for pub get, run, build, test, clean, and doctor\n- Quick access to device selection and build variants\n\n### Setup\n\nAfter installation, run **Install Flutter SDK** once. Install **Dart Support** for Dart language features and analysis server integration. Existing Flutter projects are recognized when you open their project directory.",
+    "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/flutter-support",
+    "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/flutter-support-1.1.0.zip",
+    "sha256": "99a45176b25fc0410d34f16ef2b6b333420fbf006445beb26d75ab3436e78163",
+    "price": 5
+  },
+  {
+    "id": "org.cosmicide.plugins.vnc",
+    "name": "X11 & VNC Desktop Display",
+    "version": "1.0.0",
+    "author": "Cosmic IDE",
+    "description": "Dedicated X11 / VNC desktop display tab (:1) for GUI applications in any language (Java, Python, C/C++, Rust, etc.).",
+    "detailedDescription": "## X11 & VNC Desktop Display\n\nProvides a dedicated **VNC Display** tab in the editor and configures `DISPLAY=:1` across Cosmic IDE so GUI applications in any language (Java AWT/Swing/JavaFX, Python Tkinter/PyGame/Qt, C/C++ SDL/GTK/X11, Rust, etc.) natively attach when launched with the IDE Run button or terminal.\n\n### Features\n\n- Dedicated **VNC Display** tab in the editor tab bar (not tied to Java or code previews)\n- Automatic `DISPLAY=:1` environment configuration and background TigerVNC (`Xvnc :1` + `openbox`) lifecycle management\n- Native attachment when pressing the IDE's **Run** button for Java, Python, C/C++, Rust, and other X11 programs\n- Interactive canvas with touch-to-mouse translation (tap, drag, right-click, scroll)\n- On-screen keyboard input bar transmitting standard X11 keysyms\n\n### Setup\n\nRun **Install TigerVNC and GUI dependencies** once to install `tigervnc`, `xorg-server-xvfb`, and `openbox`.",
+    "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/vnc-support",
+    "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/vnc-support-1.0.0.zip",
+    "sha256": "2415cfda6ad72d1fbc13659bfdb7a417583156beff3adc03b4b5ca6ffdbfc16f"
+  },
+  {
+    "id": "org.cosmicide.plugins.dap",
+    "name": "Visual Debugger (DAP)",
+    "version": "1.0.0",
+    "author": "Cosmic IDE",
+    "description": "Core Debug Adapter Protocol (DAP) visual debugger engine and UI. Connects to language-contributed DAP providers with gutter breakpoints, inline variables, call stack, watches, and REPL.",
+    "detailedDescription": "## Visual Debugger (DAP)\n\nCore **Debug Adapter Protocol (DAP)** visual debugger engine and UI deeply integrated with the Cosmic IDE editor.\n\n### Modular Inter-Plugin Architecture\n\n- **Core Engine & UI (`dap-support`)**: Provides the DAP wire client (`Content-Length` JSON-RPC), editor gutter breakpoints, execution line highlighting, inline variable rendering, floating stepping toolbar, bottom **Debugger** tool window, watches, and interactive REPL.\n- **Plugin-to-Plugin DAP Contract (`org.cosmicide.dap.adapterProvider` & `PluginEvents`)**: Individual language plugins (`python-support`, `clangd-support`, `rust-support`, `zig-support`, `swift-support`, `java-support`, `dart-support`, `lua-support`, etc.) register their language-specific DAP debuggers directly with `dap-support` via the inter-plugin `ExtensionPoint(\"org.cosmicide.dap.adapterProvider\", Map::class.java)` and `PluginEvents` topic `\"dap.adapter.register\"` — with zero DAP provider classes in `:ide-api`.\n- **Custom & Remote Adapters (`.cosmic/launch.json`)**: Also supports custom stdio adapters and remote TCP socket DAP servers.",
+    "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/dap-support",
+    "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/dap-support-1.0.0.zip",
+    "sha256": "65c756ab46da74331acedb9812c89aea01ca76c4dd946d10e36322b6a2e35f26"
+  },
+  {
+    "id": "org.cosmicide.plugins.http",
+    "name": "HTTP & REST API Client",
+    "version": "1.0.0",
+    "author": "Cosmic IDE",
+    "description": "Mobile-optimized HTTP/REST client with .http/.rest file support, inline ▶ Send Request lenses, formatted JSON response bottom sheets, and a dedicated REST Client tab.",
+    "detailedDescription": "## HTTP & REST API Client\n\nTest REST and GraphQL APIs directly in Cosmic IDE without typing long `curl` commands on a touch keyboard.\n\n### Features\n\n- **`.http` & `.rest` File Support + Inline ▶ Send Lens**: Open any `.http` or `.rest` file, tap the **▶ Send** lens pill or gutter play icon on a request, and inspect formatted syntax-colored JSON responses, headers, cookies, latency, and status codes in a bottom sheet.\n- **Dedicated REST Client Tab**: Mobile-optimized Insomnia-style workspace tab with touch-friendly method pills (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`), URL snippet chips (`{{baseUrl}}`, `{{$uuid}}`, `https://`), query params, Bearer/Basic/API-Key auth, headers, and JSON body formatter.\n- **Environments & Variables**: Define `@var = value` in `.http` files or switch between `Local`, `Staging`, and `Production` environments with `{{variable}}` interpolation.\n- **Powered by Ktor**: Uses Cosmic IDE's built-in Ktor CIO HTTP engine.",
+    "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/http-support",
+    "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/http-support-1.0.0.zip",
+    "sha256": "126d97d11ee7c2a15187a5b77398cb35c7febc18d67dd9b180f4e4ac8c2b6675"
   }
 ]

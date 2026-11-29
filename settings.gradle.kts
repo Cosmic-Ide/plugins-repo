@@ -7,10 +7,14 @@ pluginManagement {
         mavenCentral()
     }
 }
+plugins {
+    id("org.gradle.toolchains.foojay-resolver-convention") version "1.0.0"
+}
 
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
+        mavenLocal()
         google()
         mavenCentral()
         maven("https://central.sonatype.com/repository/maven-snapshots/")
@@ -40,3 +44,9 @@ include(":plugins:swift-support")
 include(":plugins:ant-support")
 include(":plugins:zig-support")
 include(":plugins:diff-support")
+include(":plugins:dart-support")
+include(":plugins:flutter-support")
+include(":plugins:vnc-support")
+include(":plugins:dap-support")
+include(":plugins:http-support")
+

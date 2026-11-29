@@ -1,0 +1,5 @@
+-keep class org.cosmicide.plugins.http.HttpPlugin { *; }
+-dontwarn org.cosmicide.**
+-dontwarn androidx.compose.**
+-dontwarn kotlinx.coroutines.**
+-dontwarn io.ktor.**
