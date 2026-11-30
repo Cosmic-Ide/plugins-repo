@@ -623,34 +623,41 @@ private object FlutterRunConfigurationProvider : RunConfigurationProvider {
     }
 }
 
+private const val FLUTTER_PKG_URL =
+    "https://github.com/PranavPurwar/android-tools/releases/download/latest/flutter-aarch64.pkg.tar.zst"
+
 private val INSTALL_FLUTTER_COMMAND = $$"""
     set -e
     if command -v flutter >/dev/null 2>&1; then
         echo "Flutter SDK already installed"
         exit 0
     fi
-    export FLUTTER_ROOT="$HOME/development/flutter"
-    mkdir -p "$HOME/development"
-    if [ ! -d "$FLUTTER_ROOT" ]; then
-        git clone https://github.com/flutter/flutter.git -b stable "$FLUTTER_ROOT"
-    fi
+
+    TMP_DIR="$(mktemp -d)"
+    trap 'rm -rf "$TMP_DIR"' EXIT
+
+    curl -fSL "$$FLUTTER_PKG_URL" -o "${TMP_DIR}/flutter-aarch64.pkg.tar.zst"
+    pacman -U --noconfirm "${TMP_DIR}/flutter-aarch64.pkg.tar.zst"
+
+    export FLUTTER_ROOT="/opt/flutter"
     export PATH="$FLUTTER_ROOT/bin:$PATH"
 
     for rc in "$HOME/.bashrc" "$HOME/.profile" "$HOME/.bash_profile"; do
         touch "$rc"
-        if ! grep -q "FLUTTER_ROOT" "$rc" 2>/dev/null; then
-            echo 'export FLUTTER_ROOT=$HOME/development/flutter' >> "$rc"
+        sed -i '/^export FLUTTER_ROOT=/d' "$rc" 2>/dev/null || true
+        echo 'export FLUTTER_ROOT=/opt/flutter' >> "$rc"
+        if ! grep -q '/opt/flutter/bin' "$rc" 2>/dev/null; then
             echo 'export PATH=$FLUTTER_ROOT/bin:$PATH' >> "$rc"
         fi
     done
 
     export ANDROID_HOME="${ANDROID_HOME:-$HOME/Android/sdk}"
     if [ -d "$ANDROID_HOME" ]; then
-        "$FLUTTER_ROOT/bin/flutter" config --android-sdk "$ANDROID_HOME" || true
+        flutter config --android-sdk "$ANDROID_HOME" || true
     fi
 
     flutter --version || true
-    flutter doctor --android-licenses || true
+    yes | flutter doctor --android-licenses >/dev/null 2>&1 || true
 """.trimIndent()
 
 private fun flutterAppName(root: File): String? {

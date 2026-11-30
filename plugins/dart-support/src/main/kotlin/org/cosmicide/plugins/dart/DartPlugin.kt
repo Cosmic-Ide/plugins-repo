@@ -21,6 +21,8 @@ import org.cosmicide.editor.LspServerDefinition
 import org.cosmicide.editor.LspServerProvider
 import org.cosmicide.editor.LspServerRequest
 import org.cosmicide.editor.TreeSitterGrammarProvider
+import org.cosmicide.editor.registerTextMateGrammar
+import org.cosmicide.editor.registerTreeSitterGrammar
 import org.cosmicide.plugin.api.CosmicPlugin
 import org.cosmicide.plugin.api.ExtensionPoint
 import org.cosmicide.plugin.api.PluginContext
@@ -86,10 +88,26 @@ class DartPlugin : CosmicPlugin by plugin(
         val commandService = context.services.require(IdeServices.COMMAND_EXECUTION)
         val processService = context.services.require(IdeServices.TOOL_PROCESS)
 
-        context.register(
-            point = EditorExtensionPoints.TREE_SITTER_PROVIDER,
-            extension = DartTreeSitterGrammarProvider,
-            priority = 350
+        val treeSitterPointer = runCatching { DartTreeSitterNative.languagePointer() }
+            .onFailure { error ->
+                context.logger.warn("Dart Tree-sitter grammar could not be loaded", error)
+            }
+            .getOrDefault(0L)
+        context.registerTreeSitterGrammar(
+            id = "org.cosmicide.plugins.dart.treesitter",
+            displayName = "Dart Tree-sitter highlighting",
+            languageId = "dart",
+            highlightQuery = DartTreeSitterGrammarProvider.highlightQuery,
+            languagePointer = treeSitterPointer,
+            priority = 350,
+            "dart"
+        )
+        context.registerTextMateGrammar(
+            id = "org.cosmicide.plugins.dart.textmate",
+            displayName = "Dart syntax highlighting",
+            grammarJson = DartTextMateGrammar.json,
+            priority = 350,
+            "dart"
         )
         context.register(
             point = EditorExtensionPoints.LSP_SERVER_PROVIDER,
@@ -761,6 +779,28 @@ private object PubspecCompletionProvider : CompletionProvider {
             )
         }
     }
+}
+
+private object DartTextMateGrammar {
+    private const val RESOURCE = "textmate/dart.tmLanguage.json"
+
+    val json: String by lazy {
+        val stream = DartPlugin::class.java.classLoader?.getResourceAsStream(RESOURCE)
+            ?: DartPlugin::class.java.getResourceAsStream("/$RESOURCE")
+            ?: error("Bundled Dart grammar not found: $RESOURCE")
+        stream.bufferedReader().use { it.readText() }.removePrefix("\uFEFF")
+    }
+}
+
+private object DartTreeSitterNative {
+    private const val LIBRARY = "dart_treesitter"
+
+    init {
+        System.loadLibrary(LIBRARY)
+    }
+
+    @JvmStatic
+    external fun languagePointer(): Long
 }
 
 private object DartTreeSitterGrammarProvider : TreeSitterGrammarProvider {

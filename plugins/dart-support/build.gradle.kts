@@ -16,7 +16,22 @@ android {
         targetSdk = 37
         versionCode = 2
         versionName = "1.1.0"
+
+        externalNativeBuild {
+            cmake {
+                abiFilters += listOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
+            }
+        }
     }
+
+    externalNativeBuild {
+        cmake {
+            version = "4.1.2"
+            path = file("src/main/cpp/CMakeLists.txt")
+        }
+    }
+
+    ndkVersion = "30.0.16248370"
 
     buildTypes {
         release {

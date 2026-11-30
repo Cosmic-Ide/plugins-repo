@@ -1,6 +1,5 @@
 package org.cosmicide.buildlogic
 
-import java.security.MessageDigest
 import org.gradle.api.DefaultTask
 import org.gradle.api.Plugin
 import org.gradle.api.Project
@@ -10,6 +9,7 @@ import org.gradle.api.tasks.PathSensitive
 import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskAction
 import org.gradle.api.tasks.bundling.Zip
+import java.security.MessageDigest
 
 private const val PLUGIN_MANIFEST_PATH = "src/main/plugin/plugin.json"
 
@@ -80,6 +80,9 @@ class CosmicPluginPackagingPlugin : Plugin<Project> {
         val manifest = project.layout.projectDirectory.file(PLUGIN_MANIFEST_PATH)
         val manifestText = project.providers.fileContents(manifest).asText
         val apkDirectory = project.layout.buildDirectory.dir("outputs/apk/prod/release")
+        val nativeLibsDirectory = project.layout.buildDirectory.dir(
+            "intermediates/stripped_native_libs/prodRelease/stripProdReleaseDebugSymbols/out/lib"
+        )
         val artifactsDirectory =
             project.rootProject.layout.projectDirectory.dir("artifacts")
         val pluginIndexFile =
@@ -99,6 +102,9 @@ class CosmicPluginPackagingPlugin : Plugin<Project> {
             from(apkDirectory) {
                 include("*.apk")
                 rename { "plugin.apk" }
+            }
+            from(nativeLibsDirectory) {
+                into("lib")
             }
             from(manifest)
 

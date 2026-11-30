@@ -3,4 +3,8 @@
     public *;
 }
 
+-keep class org.cosmicide.plugins.dart.DartTreeSitterNative {
+    public *;
+}
+
 -dontwarn kotlinx.serialization.**

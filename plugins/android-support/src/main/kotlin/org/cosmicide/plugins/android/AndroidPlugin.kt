@@ -70,7 +70,6 @@ import org.cosmicide.plugin.api.register
 import org.cosmicide.project.CommandExecutionService
 import org.cosmicide.project.CommandRequest
 import org.cosmicide.project.IdeServices
-import org.cosmicide.project.OperationMessageKind
 import org.cosmicide.project.OperationReporter
 import org.cosmicide.project.OperationUpdate
 import org.cosmicide.project.Project
@@ -291,12 +290,15 @@ class AndroidPlugin : CosmicPlugin by plugin(
 
 private suspend fun syncAndroidShellEnvironment(commandService: CommandExecutionService) =
     runCatching {
-        val syncEnvScript = """
-        for rc in "${'$'}HOME/.bashrc" "${'$'}HOME/.profile" "${'$'}HOME/.bash_profile"; do
-            touch "${'$'}rc"
-            if ! grep -q "ANDROID_HOME" "${'$'}rc" 2>/dev/null; then
-                echo 'export ANDROID_HOME=${'$'}HOME/Android/sdk' >> "${'$'}rc"
-                echo 'export PATH=${'$'}PATH:${'$'}ANDROID_HOME/cmdline-tools/latest/bin:${'$'}ANDROID_HOME/platform-tools' >> "${'$'}rc"
+        val syncEnvScript = $$"""
+        for rc in "$HOME/.bashrc" "$HOME/.profile" "$HOME/.bash_profile"; do
+            touch "$rc"
+            if ! grep -q "ANDROID_HOME" "$rc" 2>/dev/null; then
+                echo 'export ANDROID_HOME=$HOME/Android/sdk' >> "$rc"
+                echo 'export PATH=$PATH:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools' >> "$rc"
+            fi
+            if ! grep -q "SDK_TEST_BASE_URL" "$rc" 2>/dev/null; then
+                echo 'export SDK_TEST_BASE_URL="$$SDK_REPO_BASE_URL"' >> "$rc"
             fi
         done
     """.trimIndent()
@@ -836,6 +838,7 @@ private class AndroidSettingsUiProvider(
             }
             success
         } catch (e: Exception) {
+            e.printStackTrace()
             onProgress("Download error: ${e.message}")
             false
         }
@@ -892,7 +895,7 @@ private class AndroidSettingsUiProvider(
         ).exists()
 
     private fun isBuildToolSupported(version: String) =
-        version in setOf("35.0.1", "36.0.0", "36.1.0", "37.0.0")
+        version.substringBefore(".").toIntOrNull()?.let { it >= 31 } == true
 
     private fun isNdkSupported(version: String): Boolean {
         val prefixes = listOf("26.", "27.", "28.", "29.", "30.")
@@ -900,36 +903,37 @@ private class AndroidSettingsUiProvider(
     }
 }
 
+private const val SDK_REPO_BASE_URL =
+    "https://github.com/PranavPurwar/android-tools/releases/download/latest/"
+
 private val INSTALL_COMMAND = $$"""
 set -e
 SDK_DIR="$HOME/Android/sdk"
-mkdir -p "${SDK_DIR}"
+mkdir -p "${SDK_DIR}/cmdline-tools/latest"
 
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-curl -L https://dl.google.com/android/repository/commandlinetools-linux-15859902_latest.zip -o "${TMP_DIR}/cmdline-tools.zip"
-unzip -q "${TMP_DIR}/cmdline-tools.zip" -d "${TMP_DIR}/android-sdk-tools"
-mkdir -p "${SDK_DIR}/cmdline-tools/latest"
-cp -r "${TMP_DIR}/android-sdk-tools/cmdline-tools"/* "${SDK_DIR}/cmdline-tools/latest/"
+curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux-15859902_latest.zip -o "${TMP_DIR}/cmdline-tools.zip"
+unzip -q "${TMP_DIR}/cmdline-tools.zip" -d "${TMP_DIR}"
+cp -rf "${TMP_DIR}/cmdline-tools"/* "${SDK_DIR}/cmdline-tools/latest/"
 
 for rc in "$HOME/.bashrc" "$HOME/.profile" "$HOME/.bash_profile"; do
     touch "$rc"
-    if ! grep -q "ANDROID_HOME" "$rc" 2>/dev/null; then
+    grep -q "ANDROID_HOME" "$rc" 2>/dev/null || {
         echo 'export ANDROID_HOME=$HOME/Android/sdk' >> "$rc"
         echo 'export PATH=$PATH:$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools' >> "$rc"
-    fi
+    }
+    sed -i '/^export SDK_TEST_BASE_URL=/d' "$rc" 2>/dev/null || true
+    echo 'export SDK_TEST_BASE_URL="$$SDK_REPO_BASE_URL"' >> "$rc"
 done
 
 export ANDROID_HOME="${SDK_DIR}"
 export PATH="$PATH:${ANDROID_HOME}/cmdline-tools/latest/bin:${ANDROID_HOME}/platform-tools"
-
-curl -fsSL https://raw.githubusercontent.com/Commit451/android-arm-build-tools/main/install.sh -o "${ANDROID_HOME}/install.sh"
-chmod +x "${ANDROID_HOME}/install.sh"
+export SDK_TEST_BASE_URL="$$SDK_REPO_BASE_URL"
 
 yes | sdkmanager --licenses >/dev/null || true
 sdkmanager "build-tools;37.0.0"
-"${ANDROID_HOME}/install.sh" --version 37.0.0
 touch "${ANDROID_HOME}/build-tools/37.0.0/.patched"
 
 mkdir -p "$HOME/.gradle"

@@ -1,0 +1,1 @@
+Generated Dart Tree-sitter parser from https://github.com/nielsenko/tree-sitter-dart
