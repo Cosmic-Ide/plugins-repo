@@ -737,7 +737,7 @@
         "detailedDescription": "## HTTP & REST API Client\n\nTest REST and GraphQL APIs directly in Cosmic IDE without typing long `curl` commands on a touch keyboard.\n\n### Features\n\n- **`.http` & `.rest` File Support + Inline \u25b6 Send Lens**: Open any `.http` or `.rest` file, tap the **\u25b6 Send** lens pill or gutter play icon on a request, and inspect formatted syntax-colored JSON responses, headers, cookies, latency, and status codes in a bottom sheet.\n- **Dedicated REST Client Tab**: Mobile-optimized Insomnia-style workspace tab with touch-friendly method pills (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`), URL snippet chips (`{{baseUrl}}`, `{{$uuid}}`, `https://`), query params, Bearer/Basic/API-Key auth, headers, and JSON body formatter.\n- **Environments & Variables**: Define `@var = value` in `.http` files or switch between `Local`, `Staging`, and `Production` environments with `{{variable}}` interpolation.\n- **Powered by Ktor**: Uses Cosmic IDE's built-in Ktor CIO HTTP engine.",
         "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/http-support",
         "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/http-support-1.0.0.zip",
-        "sha256": "2f6461b20e9bf1c67c0a7ece15e54232a45ebf27c7be44e18af5c28b63a2d562",
+        "sha256": "a0d438ec4ade6b469ec090a5515d8648c4e932160615b56cfe9c3f4577c93e11",
         "capabilities": [
             "editor.events",
             "editor.preview",

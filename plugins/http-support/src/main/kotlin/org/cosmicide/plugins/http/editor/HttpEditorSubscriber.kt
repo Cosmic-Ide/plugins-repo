@@ -44,7 +44,7 @@ object HttpEditorSubscriber : EditorSessionSubscriber {
     )
     private val VARIABLE_DEF_REGEX = Regex("^\\s*(@[A-Za-z0-9_.-]+)\\s*(=)\\s*(.*)$")
     private val HEADER_REGEX = Regex("^([A-Za-z0-9-]+)\\s*(:)\\s*(.*)$")
-    private val TEMPLATE_VAR_REGEX = Regex("\\{\\{[^}]+}}")
+    private val TEMPLATE_VAR_REGEX = Regex("\\{\\{[^}]+\\}\\}")
     private val JSON_KEY_REGEX = Regex("\"([^\"]+)\"\\s*:")
     private val JSON_STRING_VAL_REGEX = Regex(":\\s*(\"[^\"]*\")")
     private val JSON_NUM_BOOL_REGEX = Regex(":\\s*(-?\\d+(?:\\.\\d+)?|true|false|null)\\b")

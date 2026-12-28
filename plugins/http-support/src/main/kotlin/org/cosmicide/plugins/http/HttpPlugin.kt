@@ -498,7 +498,7 @@ private object HttpDiagnosticProvider : DiagnosticProvider {
     override val displayName = "HTTP Request Validator"
     override val priority = 350
 
-    private val VAR_REF_REGEX = Regex("""\{\{([A-Za-z0-9_.-]+|\$[A-Za-z0-9_]+)(?:\s+[^}]*)?}}""")
+    private val VAR_REF_REGEX = Regex("""\{\{([A-Za-z0-9_.-]+|\$[A-Za-z0-9_]+)(?:\s+[^}]*)?\}\}""")
     private val BUILTINS = setOf("\$uuid", "\$guid", "\$timestamp", "\$isoTimestamp", "\$randomInt")
 
     override fun supports(context: EditorDocumentContext): Boolean =
@@ -559,7 +559,7 @@ private object HttpVariableHoverProvider : HoverProvider {
     override val displayName = "HTTP Variable Hover"
     override val priority = 350
 
-    private val HOVER_VAR_REGEX = Regex("""\{\{([A-Za-z0-9_.-]+)}}""")
+    private val HOVER_VAR_REGEX = Regex("""\{\{([A-Za-z0-9_.-]+)\}\}""")
 
     override fun supports(context: EditorDocumentContext): Boolean =
         HttpFileParser.isHttpFile(context.file)

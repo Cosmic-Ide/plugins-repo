@@ -33,7 +33,7 @@ object HttpFileParser {
     private val NAME_DIRECTIVE_REGEX =
         Regex("^\\s*(?:#|//)\\s*@name\\s+(.+?)\\s*$", RegexOption.IGNORE_CASE)
     private val HEADER_LINE_REGEX = Regex("^\\s*([A-Za-z0-9!#$%&'*+.^_`|~-]+)\\s*:\\s*(.*?)\\s*$")
-    private val TEMPLATE_VAR_REGEX = Regex("\\{\\{\\s*([^}]+?)\\s*}}")
+    private val TEMPLATE_VAR_REGEX = Regex("\\{\\{\\s*([^}]+?)\\s*\\}\\}")
 
     fun isHttpFile(file: File?): Boolean {
         if (file == null) return false
