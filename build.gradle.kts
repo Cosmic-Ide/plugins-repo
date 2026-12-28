@@ -16,9 +16,14 @@ subprojects {
         apply<CosmicPluginPackagingPlugin>()
         pluginManager.withPlugin("com.android.application") {
             afterEvaluate {
+                val safePkg = name.replace(Regex("[^A-Za-z0-9]"), "_").lowercase()
+                val repackageRules = layout.buildDirectory.file("generated/proguard/repackage.pro").get().asFile
+                repackageRules.parentFile.mkdirs()
+                repackageRules.writeText("-repackageclasses 'org.cosmicide.plugins.internal.$safePkg'\n")
                 extensions.configure<ApplicationExtension> {
                     buildTypes.named("release") {
                         proguardFile(rootProject.layout.projectDirectory.file("proguard-common.pro").asFile)
+                        proguardFile(repackageRules)
                     }
                 }
             }
