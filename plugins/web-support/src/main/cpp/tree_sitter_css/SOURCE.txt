@@ -1,0 +1,6 @@
+Generated CSS Tree-sitter parser.
+Repository: https://github.com/tree-sitter/tree-sitter-css
+Default branch: master
+Commit: dda5cfc5722c429eaba1c910ca32c2c0c5bb1a3f
+Symbol: tree_sitter_css
+Source path: src

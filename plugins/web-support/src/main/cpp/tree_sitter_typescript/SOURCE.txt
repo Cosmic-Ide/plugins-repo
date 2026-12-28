@@ -1,0 +1,7 @@
+Generated TypeScript and TSX Tree-sitter parsers.
+Repository: https://github.com/tree-sitter/tree-sitter-typescript
+Default branch: master
+Commit: 75b3874edb2dc714fb1fd77a32013d0f8699989f
+Symbols: tree_sitter_typescript (typescript/src), tree_sitter_tsx (tsx/src)
+Source paths: typescript/src, tsx/src, common/scanner.h
+Layout mirrors upstream so scanner.c's "../../common/scanner.h" include resolves.

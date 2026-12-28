@@ -1,31 +1,67 @@
-; Tags
+; Inlined HTML tag queries (Tree-sitter queries do not resolve "; inherits:" automatically)
+
 (tag_name) @tag
-(start_tag (tag_name) @tag)
-(end_tag (tag_name) @tag)
-
-; Attributes & Directives
-(attribute_name) @tag.attribute
-(directive_name) @keyword
-(directive_argument) @property
-(directive_modifier) @property
-
-; Values
+(erroneous_end_tag_name) @tag.error
+(attribute_name) @attribute
 (attribute_value) @string
-(quoted_attribute_value) @string
-
-; Comments
 (comment) @comment
 
-; Delimiters
 [
   "<"
-  "</"
   ">"
+  "</"
   "/>"
-  "="
-] @operator
+] @punctuation.bracket
 
 [
-  "{{"
-  "}}"
+  "["
+  "]"
 ] @punctuation.bracket
+
+[
+  ":"
+  "."
+] @character.special
+
+[
+  (interpolation)
+  "@"
+] @punctuation.special
+
+(interpolation
+  (raw_text) @none)
+
+(dynamic_directive_inner_value) @variable
+
+(directive_name) @tag.attribute
+
+; Accessing a component object's field
+(":"
+  .
+  (directive_value) @variable.member)
+
+("."
+  .
+  (directive_value) @property)
+
+; @click is like onclick for HTML
+("@"
+  .
+  (directive_value) @function.method)
+
+; Used in v-slot, declaring position the element should be put in
+("#"
+  .
+  (directive_value) @variable)
+
+(directive_attribute
+  (quoted_attribute_value) @punctuation.special)
+
+(directive_attribute
+  (quoted_attribute_value
+    (attribute_value) @none))
+
+(directive_modifier) @function.method
+
+((template_element) @_template
+  (#set! @_template bo.commentstring "<!-- %s -->"))

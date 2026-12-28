@@ -2,5 +2,3 @@
     public <init>();
     public *;
 }
-
--dontwarn kotlinx.serialization.**

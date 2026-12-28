@@ -23,6 +23,7 @@ import org.cosmicide.editor.EditorFormatterResult
 import org.cosmicide.editor.FoldingRangeProvider
 import org.cosmicide.editor.registerContextMenuAction
 import org.cosmicide.editor.registerLspServer
+import org.cosmicide.editor.registerTreeSitterGrammar
 import org.cosmicide.plugin.api.CosmicPlugin
 import org.cosmicide.plugin.api.PluginContext
 import org.cosmicide.plugin.api.PluginSetupAction
@@ -68,6 +69,13 @@ class JSONPlugin : CosmicPlugin by plugin(
                     ?.bufferedReader()?.use { it.readText() }
                 ?: error("JSON highlights.scm not found")
 
+        // registerLspServer's registerTreeSitter forwards this pointer to registerTreeSitterGrammar.
+        val jsonTreeSitterPointer = runCatching { JsonTreeSitterNative.languagePointer() }
+            .onFailure { error ->
+                context.logger.warn("JSON Tree-sitter grammar could not be loaded", error)
+            }
+            .getOrDefault(0L)
+
         context.registerLspServer(
             id = "org.cosmicide.plugins.json.lsp",
             displayName = "JSON language support"
@@ -76,7 +84,12 @@ class JSONPlugin : CosmicPlugin by plugin(
             args = listOf("--stdio")
             enableInlayHints = false
 
-            registerTreeSitter(query, "json", "jsonc", "json5", languageId = "json")
+            registerTreeSitter(
+                query,
+                "json", "jsonc", "json5",
+                languagePointer = jsonTreeSitterPointer,
+                languageId = "json"
+            )
         }
 
         context.register(
@@ -102,7 +115,8 @@ class JSONPlugin : CosmicPlugin by plugin(
 
         context.registerContextMenuAction(
             id = "org.cosmicide.plugins.json.ctx.format",
-            label = "Format JSON"
+            label = "Format JSON",
+            fileExtensions = setOf("json", "jsonc", "jsonl")
         ) { ctx ->
             val indent = context.settings.getInt("indentSpaces", 2)
             val sortKeys = context.settings.getBoolean("sortKeysOnFormat", false)
@@ -119,7 +133,8 @@ class JSONPlugin : CosmicPlugin by plugin(
 
         context.registerContextMenuAction(
             id = "org.cosmicide.plugins.json.ctx.minify",
-            label = "Minify JSON"
+            label = "Minify JSON",
+            fileExtensions = setOf("json", "jsonc", "jsonl")
         ) { ctx ->
             val minified = JsonTools.minify(ctx.editor.buffer.getText())
             if (minified != null) {
@@ -157,14 +172,30 @@ class JSONPlugin : CosmicPlugin by plugin(
                         defaultValue = false
                     )
                 )
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "finalNewline",
+                        title = "Insert trailing newline",
+                        summary = "Append a final newline when formatting JSON documents",
+                        defaultValue = true
+                    )
+                )
             }
             section("Validation") {
                 add(
                     PluginSettingSpec.Toggle(
                         key = "validateSyntax",
                         title = "Validate JSON syntax",
-                        summary = "Report syntax errors in .json files without requiring an LSP server",
+                        summary = "Report syntax errors in .json/.jsonc files without requiring an LSP server",
                         defaultValue = true
+                    )
+                )
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "allowJsoncInJson",
+                        title = "Allow comments & trailing commas in .json",
+                        summary = "Treat standard .json files like JSONC when validating",
+                        defaultValue = false
                     )
                 )
             }
@@ -175,7 +206,7 @@ class JSONPlugin : CosmicPlugin by plugin(
             displayName = "JSON Validation Status"
         ) { statusContext ->
             val file = statusContext.activeFile
-            if (file == null || !file.extension.equals("json", ignoreCase = true)) {
+            if (file == null || file.extension.lowercase() !in JSON_EXTENSIONS) {
                 return@registerStatusBarItem flowOf(null)
             }
             val workspace = context.services.get(IdeServices.WORKSPACE)
@@ -188,16 +219,18 @@ class JSONPlugin : CosmicPlugin by plugin(
             }
             trigger.map {
                 val active = workspace?.activeFile?.value ?: file
-                if (!active.extension.equals("json", ignoreCase = true)) return@map null
+                val ext = active.extension.lowercase()
+                if (ext !in JSON_EXTENSIONS) return@map null
                 val content = runCatching {
                     workspace?.readFile(active)?.getOrNull() ?: active.readText()
                 }.getOrDefault("")
-                val error = JsonTools.validate(content)
+                val allowJsonc = ext != "json" || context.settings.getBoolean("allowJsoncInJson", false)
+                val error = JsonTools.validate(content, allowJsonc = allowJsonc)
                 StatusBarItem(
                     id = "json.validation",
-                    text = if (error == null) "JSON ✓" else "JSON ✕ Ln ${error.line + 1}",
+                    text = if (error == null) "${ext.uppercase()} ✓" else "${ext.uppercase()} ✕ Ln ${error.line + 1}",
                     icon = "code",
-                    tooltip = error?.message ?: "Valid JSON (tap to format)",
+                    tooltip = error?.message ?: "Valid ${ext.uppercase()} (tap to format)",
                     alignment = StatusBarAlignment.END,
                     priority = 135,
                     tone = if (error == null) StatusBarTone.SUCCESS else StatusBarTone.ERROR,
@@ -208,7 +241,8 @@ class JSONPlugin : CosmicPlugin by plugin(
                             val raw = ws.readFile(active).getOrNull() ?: return@launch
                             val indent = context.settings.getInt("indentSpaces", 2)
                             val sortKeys = context.settings.getBoolean("sortKeysOnFormat", false)
-                            val formatted = JsonTools.format(raw, indent, sortKeys)
+                            val finalNewline = context.settings.getBoolean("finalNewline", true)
+                            val formatted = JsonTools.format(raw, indent, sortKeys, finalNewline = finalNewline)
                             if (formatted != null) {
                                 ws.writeFile(active, formatted)
                                 ui?.notify("Formatted ${active.name}", NotificationSeverity.SUCCESS)
@@ -329,12 +363,18 @@ private class JsonFormatterProvider(
     override val priority = 300
 
     override fun supports(request: EditorFormatterRequest): Boolean =
-        request.file.extension.equals("json", ignoreCase = true)
+        request.file.extension.lowercase() in JSON_EXTENSIONS
 
     override fun format(request: EditorFormatterRequest): EditorFormatterResult {
         val indent = context.settings.getInt("indentSpaces", 2)
         val sortKeys = context.settings.getBoolean("sortKeysOnFormat", false)
-        val formatted = JsonTools.format(request.text, indent, sortKeys) ?: request.text
+        val finalNewline = context.settings.getBoolean("finalNewline", true)
+        val formatted = JsonTools.format(
+            request.text,
+            indent,
+            sortKeys,
+            finalNewline = finalNewline
+        ) ?: request.text
         return EditorFormatterResult(formatted)
     }
 }
@@ -348,10 +388,12 @@ private class JsonDiagnosticProvider(
 
     override fun supports(context: EditorDocumentContext): Boolean =
         this.context.settings.getBoolean("validateSyntax", true) &&
-                context.extension == "json"
+                context.extension in JSON_EXTENSIONS
 
     override suspend fun analyze(context: EditorDocumentContext): List<DiagnosticItem> {
-        val error = JsonTools.validate(context.text) ?: return emptyList()
+        val allowJsonc = context.extension != "json" ||
+            this.context.settings.getBoolean("allowJsoncInJson", false)
+        val error = JsonTools.validate(context.text, allowJsonc = allowJsonc) ?: return emptyList()
         val lineText = context.text.lineSequence().elementAtOrNull(error.line).orEmpty()
         val startCol = error.column.coerceIn(0, lineText.length)
         val endCol = (startCol + 1).coerceAtMost(lineText.length.coerceAtLeast(startCol))
@@ -389,17 +431,19 @@ private class JsonCodeActionProvider(
     override val priority = 300
 
     override fun supports(context: EditorDocumentContext): Boolean =
-        context.extension == "json"
+        context.extension in JSON_EXTENSIONS
 
     override suspend fun provideCodeActions(
         context: EditorDocumentContext,
         range: TextRange,
         diagnostics: List<DiagnosticItem>
     ): List<EditorCodeAction> {
+        val parsed = JsonTools.parseNormalized(context.text, allowJsonc = true) ?: return emptyList()
         val indent = this.context.settings.getInt("indentSpaces", 2)
-        val formatted = JsonTools.format(context.text, indent, sortKeys = false)
-        val sorted = JsonTools.format(context.text, indent, sortKeys = true)
-        val minified = JsonTools.minify(context.text)
+        val finalNewline = this.context.settings.getBoolean("finalNewline", true)
+        val formatted = JsonTools.render(parsed, indent, finalNewline)
+        val sorted = JsonTools.render(JsonTools.sortJsonValue(parsed), indent, finalNewline)
+        val minified = JsonTools.renderMinified(parsed)
         return buildList {
             if (formatted != null && formatted != context.text) {
                 add(
@@ -443,10 +487,15 @@ internal data class JsonValidationError(
 )
 
 internal object JsonTools {
-    fun validate(text: String): JsonValidationError? {
+    private val CHAR_ERR_REGEX = Regex("""at character (\d+)""")
+    private val LINE_ERR_REGEX = Regex("""line (\d+)""")
+    private val COL_ERR_REGEX = Regex("""column (\d+)""")
+
+    fun validate(text: String, allowJsonc: Boolean = false): JsonValidationError? {
         if (text.isBlank()) return null
+        val source = if (allowJsonc) stripJsonc(text) else text
         return try {
-            val parsed = JSONTokener(text).nextValue()
+            val parsed = JSONTokener(source).nextValue()
             if (parsed !is JSONObject && parsed !is JSONArray) {
                 JsonValidationError(0, 0, "Root JSON value must be an object or array")
             } else {
@@ -454,44 +503,143 @@ internal object JsonTools {
             }
         } catch (err: Throwable) {
             val msg = err.message ?: "Invalid JSON syntax"
-            val charMatch = Regex("""at character (\d+)""").find(msg)
-            val offset = charMatch?.groupValues?.get(1)?.toIntOrNull()
+            val offset = CHAR_ERR_REGEX.find(msg)?.groupValues?.get(1)?.toIntOrNull()
             if (offset != null) {
                 val (line, col) = offsetToLineCol(text, offset)
                 JsonValidationError(line, col, msg)
             } else {
-                val lineMatch = Regex("""line (\d+)""").find(msg)
-                val colMatch = Regex("""column (\d+)""").find(msg)
-                val line =
-                    ((lineMatch?.groupValues?.get(1)?.toIntOrNull() ?: 1) - 1).coerceAtLeast(0)
-                val col = ((colMatch?.groupValues?.get(1)?.toIntOrNull() ?: 1) - 1).coerceAtLeast(0)
+                val line = ((LINE_ERR_REGEX.find(msg)?.groupValues?.get(1)?.toIntOrNull() ?: 1) - 1)
+                    .coerceAtLeast(0)
+                val col = ((COL_ERR_REGEX.find(msg)?.groupValues?.get(1)?.toIntOrNull() ?: 1) - 1)
+                    .coerceAtLeast(0)
                 JsonValidationError(line, col, msg)
             }
         }
     }
 
-    fun format(text: String, indentSpaces: Int = 2, sortKeys: Boolean = false): String? {
-        if (text.isBlank()) return text
+    internal fun parseNormalized(text: String, allowJsonc: Boolean = true): Any? {
+        if (text.isBlank()) return null
+        val source = if (allowJsonc) stripJsonc(text) else text
         return runCatching {
-            val value = JSONTokener(text).nextValue()
-            val normalized = if (sortKeys) sortJsonValue(value) else value
-            when (normalized) {
-                is JSONObject -> normalized.toString(indentSpaces) + "\n"
-                is JSONArray -> normalized.toString(indentSpaces) + "\n"
-                else -> null
-            }
+            val value = JSONTokener(source).nextValue()
+            if (value is JSONObject || value is JSONArray) value else null
         }.getOrNull()
+    }
+
+    internal fun render(value: Any?, indentSpaces: Int = 2, finalNewline: Boolean = true): String? {
+        val suffix = if (finalNewline) "\n" else ""
+        return when (value) {
+            is JSONObject -> value.toString(indentSpaces) + suffix
+            is JSONArray -> value.toString(indentSpaces) + suffix
+            else -> null
+        }
+    }
+
+    internal fun renderMinified(value: Any?): String? = when (value) {
+        is JSONObject -> value.toString()
+        is JSONArray -> value.toString()
+        else -> null
+    }
+
+    fun format(
+        text: String,
+        indentSpaces: Int = 2,
+        sortKeys: Boolean = false,
+        finalNewline: Boolean = true
+    ): String? {
+        if (text.isBlank()) return text
+        val value = parseNormalized(text, allowJsonc = true) ?: return null
+        val normalized = if (sortKeys) sortJsonValue(value) else value
+        return render(normalized, indentSpaces, finalNewline)
     }
 
     fun minify(text: String): String? {
         if (text.isBlank()) return text
-        return runCatching {
-            when (val value = JSONTokener(text).nextValue()) {
-                is JSONObject -> value.toString()
-                is JSONArray -> value.toString()
-                else -> null
+        return renderMinified(parseNormalized(text, allowJsonc = true))
+    }
+
+    /**
+     * Replaces JSONC comments (`//`, `/* ... */`) and trailing commas before `}` or `]` with
+     * spaces while preserving newlines so character offsets still map to the original line/column.
+     */
+    internal fun stripJsonc(text: String): String {
+        val sb = StringBuilder(text.length)
+        var i = 0
+        var inString = false
+        var escaped = false
+        while (i < text.length) {
+            val ch = text[i]
+            if (inString) {
+                sb.append(ch)
+                if (escaped) {
+                    escaped = false
+                } else if (ch == '\\') {
+                    escaped = true
+                } else if (ch == '"') {
+                    inString = false
+                }
+                i++
+                continue
             }
-        }.getOrNull()
+            if (ch == '"') {
+                inString = true
+                sb.append(ch)
+                i++
+                continue
+            }
+            if (ch == '/' && i + 1 < text.length) {
+                val next = text[i + 1]
+                if (next == '/') {
+                    while (i < text.length && text[i] != '\n') {
+                        sb.append(' ')
+                        i++
+                    }
+                    continue
+                } else if (next == '*') {
+                    sb.append(' ')
+                    sb.append(' ')
+                    i += 2
+                    while (i < text.length) {
+                        if (text[i] == '*' && i + 1 < text.length && text[i + 1] == '/') {
+                            sb.append(' ')
+                            sb.append(' ')
+                            i += 2
+                            break
+                        }
+                        sb.append(if (text[i] == '\n') '\n' else ' ')
+                        i++
+                    }
+                    continue
+                }
+            }
+            sb.append(ch)
+            i++
+        }
+        // Remove trailing commas outside strings before `}` or `]`, replacing `,` with `' '`.
+        val len = sb.length
+        inString = false
+        escaped = false
+        var idx = 0
+        while (idx < len) {
+            val ch = sb[idx]
+            if (inString) {
+                if (escaped) escaped = false
+                else if (ch == '\\') escaped = true
+                else if (ch == '"') inString = false
+            } else if (ch == '"') {
+                inString = true
+            } else if (ch == ',') {
+                var lookahead = idx + 1
+                while (lookahead < len && sb[lookahead].isWhitespace()) {
+                    lookahead++
+                }
+                if (lookahead < len && (sb[lookahead] == '}' || sb[lookahead] == ']')) {
+                    sb.setCharAt(idx, ' ')
+                }
+            }
+            idx++
+        }
+        return sb.toString()
     }
 
     fun computeFoldRegions(text: String): List<FoldRegion> {
@@ -500,44 +648,64 @@ internal object JsonTools {
         var line = 0
         var inString = false
         var escaped = false
-        for (ch in text) {
+        var i = 0
+        while (i < text.length) {
+            val ch = text[i]
             if (ch == '\n') {
                 line++
                 escaped = false
+                i++
                 continue
             }
-            if (escaped) {
-                escaped = false
+            if (inString) {
+                if (escaped) escaped = false
+                else if (ch == '\\') escaped = true
+                else if (ch == '"') inString = false
+                i++
                 continue
             }
-            if (ch == '\\' && inString) {
-                escaped = true
-                continue
+            if (ch == '/' && i + 1 < text.length) {
+                if (text[i + 1] == '/') {
+                    i += 2
+                    while (i < text.length && text[i] != '\n') i++
+                    continue
+                } else if (text[i + 1] == '*') {
+                    i += 2
+                    while (i < text.length) {
+                        if (text[i] == '\n') line++
+                        else if (text[i] == '*' && i + 1 < text.length && text[i + 1] == '/') {
+                            i += 2
+                            break
+                        }
+                        i++
+                    }
+                    continue
+                }
             }
             if (ch == '"') {
-                inString = !inString
+                inString = true
+                i++
                 continue
             }
-            if (!inString) {
-                when (ch) {
-                    '{', '[' -> stack.addLast(line)
-                    '}', ']' -> {
-                        val startLine = stack.removeLastOrNull()
-                        if (startLine != null && line > startLine) {
-                            regions += FoldRegion(
-                                startLine,
-                                line,
-                                if (ch == '}') "{...}" else "[...]"
-                            )
-                        }
+            when (ch) {
+                '{', '[' -> stack.addLast(line)
+                '}', ']' -> {
+                    val startLine = stack.removeLastOrNull()
+                    if (startLine != null && line > startLine) {
+                        regions += FoldRegion(
+                            startLine,
+                            line,
+                            if (ch == '}') "{...}" else "[...]"
+                        )
                     }
                 }
             }
+            i++
         }
         return regions.sorted()
     }
 
-    private fun sortJsonValue(value: Any?): Any? = when (value) {
+    internal fun sortJsonValue(value: Any?): Any? = when (value) {
         is JSONObject -> {
             val sorted = JSONObject()
             value.keys().asSequence().toList().sorted().forEach { key ->
@@ -571,6 +739,17 @@ internal object JsonTools {
         }
         return line to col
     }
+}
+
+private object JsonTreeSitterNative {
+    private const val LIBRARY = "json_treesitter"
+
+    init {
+        System.loadLibrary(LIBRARY)
+    }
+
+    @JvmStatic
+    external fun languagePointer(): Long
 }
 
 private val JSON_EXTENSIONS = setOf("json", "jsonc", "json5")

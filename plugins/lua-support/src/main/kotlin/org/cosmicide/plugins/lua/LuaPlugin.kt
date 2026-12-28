@@ -1,7 +1,9 @@
 package org.cosmicide.plugins.lua
 
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.cosmicide.command.IdeCommand
 import org.cosmicide.command.registerCommands
 import org.cosmicide.editor.EditorAction
@@ -16,6 +18,7 @@ import org.cosmicide.editor.LspServerDefinition
 import org.cosmicide.editor.LspServerProvider
 import org.cosmicide.editor.LspServerRequest
 import org.cosmicide.editor.TreeSitterGrammarProvider
+import org.cosmicide.editor.registerTreeSitterGrammar
 import org.cosmicide.plugin.api.CosmicPlugin
 import org.cosmicide.plugin.api.ExtensionPoint
 import org.cosmicide.plugin.api.PluginContext
@@ -81,10 +84,19 @@ class LuaPlugin : CosmicPlugin by plugin(
         val processService = context.services.require(IdeServices.TOOL_PROCESS)
         val commandService = context.services.require(IdeServices.COMMAND_EXECUTION)
 
-        context.register(
-            point = EditorExtensionPoints.TREE_SITTER_PROVIDER,
-            extension = LuaTreeSitterGrammarProvider,
-            priority = 350
+        val luaTreeSitterPointer = runCatching { LuaTreeSitterNative.languagePointer() }
+            .onFailure { error ->
+                context.logger.warn("Lua Tree-sitter grammar could not be loaded", error)
+            }
+            .getOrDefault(0L)
+        context.registerTreeSitterGrammar(
+            id = "org.cosmicide.plugins.lua.treesitter",
+            displayName = "Lua Tree-sitter highlighting",
+            languageId = "lua",
+            highlightQuery = LuaTreeSitterGrammarProvider.highlightQuery,
+            languagePointer = luaTreeSitterPointer,
+            priority = 350,
+            "lua"
         )
         context.register(
             point = EditorExtensionPoints.LSP_SERVER_PROVIDER,
@@ -116,6 +128,9 @@ class LuaPlugin : CosmicPlugin by plugin(
             priority = 350
         )
         context.events.emit("dap.adapter.register", luaDapDescriptor)
+        context.registerDisposable {
+            context.events.emit("dap.adapter.unregister", mapOf("id" to luaDapDescriptor["id"]))
+        }
         context.register(
             point = ProjectExtensionPoints.TYPE_PROVIDER,
             extension = LuaProjectTypeProvider,
@@ -153,14 +168,24 @@ class LuaPlugin : CosmicPlugin by plugin(
         ) {
             section("LuaLS") {
                 add(
+                    PluginSettingSpec.Toggle(
+                        key = "enableLsp",
+                        title = "Enable LuaLS language server",
+                        summary = "Use lua-language-server for completions, diagnostics, and navigation",
+                        defaultValue = true
+                    )
+                )
+                add(
                     PluginSettingSpec.Choice(
                         key = "luaVersion",
                         title = "Lua runtime version",
                         summary = "Target Lua version reported to LuaLS",
                         defaultValue = "Lua 5.4",
                         options = listOf(
+                            PluginSettingSpec.ChoiceOption("Lua 5.5", "Lua 5.5"),
                             PluginSettingSpec.ChoiceOption("Lua 5.4", "Lua 5.4"),
                             PluginSettingSpec.ChoiceOption("Lua 5.3", "Lua 5.3"),
+                            PluginSettingSpec.ChoiceOption("Lua 5.1", "Lua 5.1"),
                             PluginSettingSpec.ChoiceOption("LuaJIT", "LuaJIT")
                         )
                     )
@@ -176,10 +201,26 @@ class LuaPlugin : CosmicPlugin by plugin(
             }
             section("StyLua") {
                 add(
+                    PluginSettingSpec.Toggle(
+                        key = "enableFormatter",
+                        title = "Enable StyLua formatter",
+                        summary = "Format Lua files with StyLua",
+                        defaultValue = true
+                    )
+                )
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "respectStyluaConfig",
+                        title = "Respect stylua.toml when present",
+                        summary = "Prefer project stylua.toml/.stylua.toml settings over plugin indent width",
+                        defaultValue = true
+                    )
+                )
+                add(
                     PluginSettingSpec.IntSlider(
                         key = "styluaIndentWidth",
-                        title = "StyLua indent width",
-                        summary = "Spaces per indentation level for StyLua",
+                        title = "Fallback StyLua indent width",
+                        summary = "Spaces per indentation level when no stylua.toml is used",
                         defaultValue = 4,
                         minValue = 2,
                         maxValue = 8
@@ -401,7 +442,7 @@ private object LuaRunConfigurationProvider : RunConfigurationProvider {
             RunConfiguration(
                 id = "org.cosmicide.plugins.lua.run.entry",
                 name = "Run $entryFile",
-                command = "lua $entryFile",
+                command = "lua '${entryFile.replace("'", "'\"'\"'")}'",
                 workingDirectory = project.root,
                 description = "Run the Lua project entry file",
                 supportsDebug = true
@@ -421,11 +462,21 @@ private class LuaLanguageServerProvider(
     override val priority = 350
 
     override fun supports(request: LspServerRequest): Boolean {
-        return request.extension.equals("lua", ignoreCase = true)
+        return context.settings.getBoolean("enableLsp", true) &&
+            request.extension.equals("lua", ignoreCase = true)
     }
 
     override fun createDefinition(request: LspServerRequest): LspServerDefinition {
-        val version = context.settings.getString("luaVersion", "Lua 5.4")
+        val rawVersion = context.settings.getString("luaVersion", "Lua 5.4")
+        val version = when (rawVersion.lowercase()) {
+            "lua 5.5", "5.5" -> "Lua 5.5"
+            "lua 5.4", "5.4" -> "Lua 5.4"
+            "lua 5.3", "5.3" -> "Lua 5.3"
+            "lua 5.2", "5.2" -> "Lua 5.2"
+            "lua 5.1", "5.1" -> "Lua 5.1"
+            "luajit" -> "LuaJIT"
+            else -> "Lua 5.4"
+        }
         return LspServerDefinition(
             id = id,
             fileExtensions = setOf("lua"),
@@ -460,43 +511,75 @@ private class StyLuaFormatterProvider(
     override val displayName = "StyLua"
     override val priority = 300
 
+    @Volatile
+    private var cachedStyluaAvailable: Boolean? = null
+
+    @Volatile
+    private var styluaCheckedAtMs: Long = 0L
+
     override fun supports(request: EditorFormatterRequest): Boolean =
-        request.file.extension.equals("lua", ignoreCase = true)
+        context.settings.getBoolean("enableFormatter", true) &&
+            request.file.extension.equals("lua", ignoreCase = true)
 
     override fun format(request: EditorFormatterRequest): EditorFormatterResult = runBlocking {
         formatAsync(request)
     }
 
+    private suspend fun isStyluaAvailable(workDir: File): Boolean {
+        val now = System.currentTimeMillis()
+        cachedStyluaAvailable?.let { cached ->
+            if (now - styluaCheckedAtMs < 30_000L) return cached
+        }
+        return commands.isCommandAvailable("stylua", workDir).also { available ->
+            cachedStyluaAvailable = available
+            styluaCheckedAtMs = System.currentTimeMillis()
+        }
+    }
+
     override suspend fun formatAsync(request: EditorFormatterRequest): EditorFormatterResult {
         val workDir = request.project?.root ?: request.file.parentFile ?: File("/")
-        if (!commands.isCommandAvailable(
-                "stylua",
-                workDir
-            )
-        ) return EditorFormatterResult(request.text)
+        if (!isStyluaAvailable(workDir)) return EditorFormatterResult(request.text)
+        val respectConfig = context.settings.getBoolean("respectStyluaConfig", true)
+        val configFile = if (respectConfig) {
+            listOf("stylua.toml", ".stylua.toml")
+                .map(workDir::resolve)
+                .firstOrNull { it.isFile }
+        } else {
+            null
+        }
         val indentWidth = context.settings.getInt("styluaIndentWidth", 4)
-        val tempFile = context.storage.resolveCache("stylua-${System.nanoTime()}.lua")
-        return try {
-            tempFile.parentFile?.mkdirs()
-            tempFile.writeText(request.text)
-            val res = commands.execute(
-                CommandRequest(
-                    command = "stylua",
-                    arguments = listOf(
-                        "--indent-type",
-                        "Spaces",
-                        "--indent-width",
-                        indentWidth.toString(),
-                        tempFile.absolutePath
-                    ),
-                    workingDirectory = workDir
+        return withContext(Dispatchers.IO) {
+            val tempFile = context.storage.resolveCache("stylua-${System.nanoTime()}.lua")
+            try {
+                tempFile.parentFile?.mkdirs()
+                tempFile.writeText(request.text)
+                val args = buildList {
+                    if (configFile != null) {
+                        add("--config-path")
+                        add(configFile.absolutePath)
+                    } else {
+                        add("--indent-type")
+                        add("Spaces")
+                        add("--indent-width")
+                        add(indentWidth.toString())
+                    }
+                    add("--stdin-filepath")
+                    add(request.file.absolutePath)
+                    add(tempFile.absolutePath)
+                }
+                val res = commands.execute(
+                    CommandRequest(
+                        command = "stylua",
+                        arguments = args,
+                        workingDirectory = workDir
+                    )
                 )
-            )
-            if (res.successful) EditorFormatterResult(tempFile.readText()) else EditorFormatterResult(
-                request.text
-            )
-        } finally {
-            runCatching { tempFile.delete() }
+                if (res.successful) EditorFormatterResult(tempFile.readText()) else EditorFormatterResult(
+                    request.text
+                )
+            } finally {
+                runCatching { tempFile.delete() }
+            }
         }
     }
 }
@@ -536,7 +619,7 @@ private object LuaProjectTaskProvider : ProjectTaskProvider {
 
     override suspend fun tasks(project: Project): List<ProjectTask> = buildList {
         findLuaEntryFile(project.root)?.let { entry ->
-            add(ProjectTask("$id.run", "lua $entry", "lua $entry", "Run Lua entry file", "Run"))
+            add(ProjectTask("$id.run", "lua $entry", "lua '${entry.replace("'", "'\"'\"'")}'", "Run Lua entry file", "Run"))
         }
         add(ProjectTask("$id.repl", "lua -i", "lua -i", "Open interactive Lua REPL", "Tools"))
         add(
@@ -613,6 +696,17 @@ private class LuaProjectActionProvider(
         check(res.successful) { "Lua ${request.actionId} failed (${res.exitCode})" }
         return ProjectActionResult("Lua ${request.actionId} passed")
     }
+}
+
+private object LuaTreeSitterNative {
+    private const val LIBRARY = "lua_treesitter"
+
+    init {
+        System.loadLibrary(LIBRARY)
+    }
+
+    @JvmStatic
+    external fun languagePointer(): Long
 }
 
 private object LuaTreeSitterGrammarProvider : TreeSitterGrammarProvider {
@@ -808,7 +902,7 @@ private object LuaProjectCommandProvider : ProjectCommandProvider {
                 add(
                     command(
                         name = "run",
-                        command = "lua $entryFile",
+                        command = "lua '${entryFile.replace("'", "'\"'\"'")}'",
                         label = "Run $entryFile",
                         description = "Run the project entry file",
                         kind = ProjectCommandKind.RUN
@@ -932,7 +1026,7 @@ private val LUA_INSTALL_COMMAND = """
 """.trimIndent()
 private val LUA_CONFIG_TEMPLATE = """
     {
-      "runtime.version": "Lua 5.5",
+      "runtime.version": "Lua 5.4",
       "workspace.checkThirdParty": false
     }
 """.trimIndent() + "\n"

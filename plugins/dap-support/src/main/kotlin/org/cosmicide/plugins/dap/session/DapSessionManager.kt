@@ -8,9 +8,14 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicLong
 import org.cosmicide.core.editor.state.EditorState
 import org.cosmicide.editor.EditorBreakpointInfo
 import org.cosmicide.editor.EditorBreakpointListener
@@ -20,6 +25,7 @@ import org.cosmicide.plugin.api.Disposable
 import org.cosmicide.plugin.api.PluginContext
 import org.cosmicide.plugin.api.events
 import org.cosmicide.plugin.api.launch
+import org.cosmicide.plugin.api.observe
 import org.cosmicide.plugin.api.observeTopic
 import org.cosmicide.plugin.api.settings
 import org.cosmicide.plugins.dap.api.ContributedDapAdapter
@@ -29,6 +35,7 @@ import org.cosmicide.plugins.dap.protocol.DapCapabilities
 import org.cosmicide.plugins.dap.protocol.DapLaunchConfig
 import org.cosmicide.plugins.dap.protocol.DapOutputCategory
 import org.cosmicide.plugins.dap.protocol.DapOutputEntry
+import org.cosmicide.plugins.dap.protocol.DapRequestType
 import org.cosmicide.plugins.dap.protocol.DapScope
 import org.cosmicide.plugins.dap.protocol.DapSessionState
 import org.cosmicide.plugins.dap.protocol.DapStackFrame
@@ -40,6 +47,7 @@ import org.cosmicide.plugins.dap.protocol.DapWatchResult
 import org.cosmicide.project.CommandRequest
 import org.cosmicide.project.IdeServices
 import org.cosmicide.project.Project
+import org.cosmicide.workspace.WorkspaceEvent
 import org.cosmicide.workspace.WorkspaceService
 import org.json.JSONArray
 import org.json.JSONObject
@@ -63,11 +71,19 @@ object DapSessionManager {
 
     const val TOOL_WINDOW_TAB_ID = "dap-debugger"
     const val SETTING_VERBOSE_PROTOCOL_LOGS = "verboseProtocolLogs"
+    const val SETTING_MAX_CONSOLE_LINES = "maxConsoleLines"
+    const val SETTING_STOP_ON_ENTRY_DEFAULT = "stopOnEntryDefault"
+    const val SETTING_AUTO_OPEN_DEBUGGER = "autoOpenDebugger"
+    const val SETTING_SHOW_INLINE_VALUES = "showInlineValues"
+
+    private val TOKEN_REGEX = Regex("\\b[A-Za-z_][A-Za-z0-9_]*\\b")
 
     @Volatile
     private var pluginContext: PluginContext? = null
     private var managerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var breakpointSubscription: Disposable? = null
+    private val sessionMutex = Mutex()
+    private val sessionGeneration = AtomicLong(0L)
 
     @Volatile
     private var isUpdatingVerifiedLines: Boolean = false
@@ -80,10 +96,16 @@ object DapSessionManager {
     private val emptyExecutionPositionFlow =
         MutableStateFlow<EditorExecutionPosition?>(null).asStateFlow()
 
+    @Volatile
     private var activeTransport: DapTransport? = null
+    @Volatile
     private var activeProviderConnection: DapAdapterConnection? = null
+    @Volatile
     private var activeProcess: Process? = null
+    @Volatile
     private var activeSocket: Socket? = null
+    private val extraProcesses = CopyOnWriteArrayList<Process>()
+    @Volatile
     private var initializedSignal: CompletableDeferred<Unit>? = null
 
     private val eventContributedAdapters =
@@ -95,6 +117,9 @@ object DapSessionManager {
 
     private val _sessionState = MutableStateFlow(DapSessionState.IDLE)
     val sessionState: StateFlow<DapSessionState> = _sessionState.asStateFlow()
+
+    private val _sessionProjectPath = MutableStateFlow<String?>(null)
+    val sessionProjectPath: StateFlow<String?> = _sessionProjectPath.asStateFlow()
 
     private val _statusDetail = MutableStateFlow("Ready to debug")
     val statusDetail: StateFlow<String> = _statusDetail.asStateFlow()
@@ -162,6 +187,12 @@ object DapSessionManager {
 
     private fun canonicalKey(file: File): String =
         runCatching { file.canonicalFile.absolutePath }.getOrElse { file.absolutePath }
+
+    fun isSessionForProject(project: Project?): Boolean {
+        val active = _sessionProjectPath.value ?: return false
+        val target = project ?: return false
+        return canonicalKey(target.root) == active
+    }
 
     fun registerEditorState(file: File, state: EditorState) {
         editorStatesByPath[canonicalKey(file)] = WeakReference(state)
@@ -240,6 +271,23 @@ object DapSessionManager {
                     _verboseProtocolLogs.value = enabled
                 }
         }
+        context.launch {
+            context.events.observe<WorkspaceEvent.ProjectClosed>().collect { event ->
+                val closedRoot = canonicalKey(event.project.root)
+                if (_sessionProjectPath.value == closedRoot) {
+                    stopSession(resetToIdle = true)
+                }
+            }
+        }
+        context.launch {
+            context.events.observe<WorkspaceEvent.ProjectOpened>().collect { event ->
+                val openedRoot = canonicalKey(event.project.root)
+                val currentSessionRoot = _sessionProjectPath.value
+                if (currentSessionRoot != null && currentSessionRoot != openedRoot) {
+                    stopSession(resetToIdle = true)
+                }
+            }
+        }
 
         breakpointSubscription?.dispose()
         breakpointSubscription = debuggerService()?.addBreakpointListener(
@@ -266,7 +314,7 @@ object DapSessionManager {
                     val adapter = DapPluginContract.parseDescriptor(rawMap) ?: return@collect
                     eventContributedAdapters[adapter.id] = adapter
                     discoverProviders()
-                    reloadProjectConfigs(activeProject(), activeFile())
+                    reloadProjectConfigsAsync(activeProject(), activeFile())
                 }
         }
         // Broadcast query event so any event-driven language plugin can announce its DAP adapter
@@ -277,7 +325,9 @@ object DapSessionManager {
     }
 
     fun shutdown() {
-        stopSession()
+        sessionGeneration.incrementAndGet()
+        cleanupResources()
+        debuggerService()?.clearExecutionPosition()
         breakpointSubscription?.dispose()
         breakpointSubscription = null
         editorStatesByPath.clear()
@@ -297,7 +347,7 @@ object DapSessionManager {
         }
         val list = mergedById.values.sortedByDescending { it.priority }
         _contributedProviders.value = list
-        reloadProjectConfigs(activeProject(), activeFile())
+        reloadProjectConfigsAsync(activeProject(), activeFile())
         return list
     }
 
@@ -317,9 +367,17 @@ object DapSessionManager {
         return latest
     }
 
-    fun reloadProjectConfigs(project: Project?, activeFile: File? = null) {
+    fun reloadProjectConfigsAsync(project: Project?, activeFile: File? = null) {
+        managerScope.launch {
+            reloadProjectConfigs(project, activeFile)
+        }
+    }
+
+    suspend fun reloadProjectConfigs(project: Project?, activeFile: File? = null) {
         val providers = discoverProviders()
-        val configs = DapLaunchConfigStore.loadConfigs(project, activeFile, providers)
+        val configs = withContext(Dispatchers.IO) {
+            DapLaunchConfigStore.loadConfigs(project, activeFile, providers)
+        }
         _availableConfigs.value = configs
         if (project != null) {
             val matchingProvider = providers.firstOrNull {
@@ -370,9 +428,13 @@ object DapSessionManager {
     }
 
     fun startAutoDebugSession(project: Project, activeFile: File?) {
-        reloadProjectConfigs(project, activeFile)
-        openToolWindowTab(TOOL_WINDOW_TAB_ID)
-        startSession(project, activeFile, _selectedConfig.value)
+        managerScope.launch {
+            reloadProjectConfigs(project, activeFile)
+            if (pluginContext?.settings?.getBoolean(SETTING_AUTO_OPEN_DEBUGGER, true) != false) {
+                openToolWindowTab(TOOL_WINDOW_TAB_ID)
+            }
+            startSessionInternal(project, activeFile, _selectedConfig.value)
+        }
     }
 
     fun startSession(
@@ -380,35 +442,50 @@ object DapSessionManager {
         activeFile: File?,
         config: DapLaunchConfig = _selectedConfig.value
     ) {
-        stopSession()
-        val resolved = config.resolveVariables(project.root, activeFile)
-        updateState(DapSessionState.INITIALIZING, "Starting ${resolved.name}...")
-        openToolWindowTab(TOOL_WINDOW_TAB_ID)
-
-        appendConsole(
-            DapOutputCategory.CONSOLE,
-            "▶ Starting DAP session '${resolved.name}' (${resolved.transportMode.label}, ${resolved.requestType.label})"
-        )
-
         managerScope.launch {
+            startSessionInternal(project, activeFile, config)
+        }
+    }
+
+    private suspend fun startSessionInternal(
+        project: Project,
+        activeFile: File?,
+        config: DapLaunchConfig
+    ) {
+        sessionMutex.withLock {
+            stopSessionLocked()
+            val gen = sessionGeneration.incrementAndGet()
+            val defaultStopOnEntry =
+                pluginContext?.settings?.getBoolean(SETTING_STOP_ON_ENTRY_DEFAULT, false) ?: false
+            val resolved = config.resolveVariables(project.root, activeFile)
+                .let { if (defaultStopOnEntry) it.copy(stopOnEntry = true) else it }
+            _sessionProjectPath.value = canonicalKey(project.root)
+            updateState(DapSessionState.INITIALIZING, "Starting ${resolved.name}...")
+            if (pluginContext?.settings?.getBoolean(SETTING_AUTO_OPEN_DEBUGGER, true) != false) {
+                openToolWindowTab(TOOL_WINDOW_TAB_ID)
+            }
+
+            appendConsole(
+                DapOutputCategory.CONSOLE,
+                "Starting DAP session '${resolved.name}' (${resolved.transportMode.label}, ${resolved.requestType.label})"
+            )
+
             runCatching {
+                if (resolved.requestType == DapRequestType.LAUNCH && resolved.adapterType == "cppdbg") {
+                    ensureNativeDebugBinary(project, activeFile, resolved.program)
+                }
+
                 val initDeferred = CompletableDeferred<Unit>()
                 initializedSignal = initDeferred
 
                 val transport = when (resolved.transportMode) {
-                    DapTransportMode.PROVIDER -> openProviderTransport(
-                        project,
-                        activeFile,
-                        resolved
-                    )
-
-                    DapTransportMode.STDIO -> openCustomStdioTransport(project, resolved)
-                    DapTransportMode.SOCKET -> openSocketTransport(resolved)
+                    DapTransportMode.PROVIDER -> openProviderTransport(project, activeFile, resolved, gen)
+                    DapTransportMode.STDIO -> openCustomStdioTransport(project, resolved, gen)
+                    DapTransportMode.SOCKET -> openSocketTransport(resolved, gen)
                 }
                 activeTransport = transport
                 transport.start()
 
-                // 1. Send `initialize`
                 val initArgs = JSONObject().apply {
                     put("clientID", "cosmic-ide")
                     put("clientName", "Cosmic IDE Visual Debugger")
@@ -418,16 +495,15 @@ object DapSessionManager {
                     put("columnsStartAt1", true)
                     put("supportsVariableType", true)
                     put("supportsVariablePaging", false)
-                    put("supportsRunInTerminalRequest", true)
+                    put("supportsRunInTerminalRequest", false)
                 }
                 val initResp = transport.sendRequest("initialize", initArgs)
                 if (!initResp.optBoolean("success", true)) {
-                    val errMsg = initResp.optString("message", "DAP initialize failed")
-                    throw IllegalStateException(errMsg)
+                    throw IllegalStateException(initResp.optString("message", "DAP initialize failed"))
                 }
                 _capabilities.value = DapCapabilities.fromJson(initResp.optJSONObject("body"))
 
-                // 2. Send `launch` or `attach`
+                var launchFailure: String? = null
                 val launchDeferred = managerScope.launch {
                     val reqArgs = JSONObject().apply {
                         put("name", resolved.name)
@@ -449,64 +525,99 @@ object DapSessionManager {
                     val resp =
                         transport.sendRequest(resolved.requestType.id, reqArgs, timeoutMs = 20_000L)
                     if (!resp.optBoolean("success", true)) {
-                        appendConsole(
-                            DapOutputCategory.STDERR,
-                            "DAP ${resolved.requestType.id} warning: ${resp.optString("message")}"
-                        )
+                        val msg = resp.optString("message", "DAP ${resolved.requestType.id} failed")
+                        launchFailure = msg
+                        appendConsole(DapOutputCategory.STDERR, msg)
                     }
                 }
 
-                // 3. Wait for `initialized` event (or timeout gracefully after 3.5s)
-                withTimeoutOrNull(3_500L) {
-                    initDeferred.await()
-                }
-
-                // 4. Sync all breakpoints from EditorDebuggerService
+                withTimeoutOrNull(3_500L) { initDeferred.await() }
                 syncAllBreakpoints(project)
-
-                // 5. Send `configurationDone` if supported
                 if (_capabilities.value.supportsConfigurationDoneRequest) {
-                    runCatching {
-                        transport.sendRequest("configurationDone", JSONObject())
-                    }
+                    runCatching { transport.sendRequest("configurationDone", JSONObject()) }
                 }
 
                 launchDeferred.join()
-                if (_sessionState.value == DapSessionState.INITIALIZING) {
+                if (launchFailure != null) {
+                    throw IllegalStateException(launchFailure)
+                }
+                if (sessionGeneration.get() == gen && _sessionState.value == DapSessionState.INITIALIZING) {
                     updateState(DapSessionState.RUNNING, "Running ${File(resolved.program).name}")
                 }
             }.onFailure { err ->
-                appendConsole(
-                    DapOutputCategory.STDERR,
-                    "✖ DAP session failed: ${err.message ?: err}"
-                )
-                updateState(DapSessionState.ERROR, err.message ?: "Failed to start DAP adapter")
-                cleanupResources()
+                if (sessionGeneration.get() == gen) {
+                    appendConsole(
+                        DapOutputCategory.STDERR,
+                        "DAP session failed: ${err.message ?: err}"
+                    )
+                    updateState(DapSessionState.ERROR, err.message ?: "Failed to start DAP adapter")
+                    cleanupResources()
+                }
             }
         }
     }
 
-    fun stopSession() {
+    private suspend fun ensureNativeDebugBinary(
+        project: Project,
+        activeFile: File?,
+        programPath: String
+    ) {
+        val binary = File(programPath)
+        val isCppSource = activeFile != null &&
+            activeFile.extension.lowercase() in setOf("c", "cpp", "cc", "cxx", "c++")
+        val needsCompile = !binary.isFile || (isCppSource && activeFile.lastModified() > binary.lastModified())
+        if (needsCompile && isCppSource && activeFile != null) {
+            val commands = pluginContext?.services?.get(IdeServices.COMMAND_EXECUTION)
+            if (commands != null) {
+                val compiler = if (activeFile.extension.lowercase() == "c") "clang" else "clang++"
+                appendConsole(
+                    DapOutputCategory.CONSOLE,
+                    "Compiling ${activeFile.name} with $compiler -g -O0..."
+                )
+                binary.parentFile?.mkdirs()
+                val compileRes = commands.execute(
+                    CommandRequest(
+                        command = compiler,
+                        arguments = listOf("-g", "-O0", activeFile.absolutePath, "-o", binary.absolutePath),
+                        workingDirectory = project.root
+                    )
+                )
+                if (compileRes.output.isNotBlank()) {
+                    appendConsole(
+                        if (compileRes.successful) DapOutputCategory.CONSOLE else DapOutputCategory.STDERR,
+                        compileRes.output.trim()
+                    )
+                }
+                if (!compileRes.successful) {
+                    throw IllegalStateException("Compilation failed (exit ${compileRes.exitCode})")
+                }
+            }
+        }
+        if (!binary.isFile) {
+            throw IllegalStateException("Debug target '${binary.name}' not found. Build it or open a C/C++ file first.")
+        }
+    }
+
+    fun stopSession(resetToIdle: Boolean = false) {
+        managerScope.launch {
+            sessionMutex.withLock {
+                stopSessionLocked(resetToIdle = resetToIdle)
+            }
+        }
+    }
+
+    private suspend fun stopSessionLocked(resetToIdle: Boolean = false) {
+        sessionGeneration.incrementAndGet()
         val currentTransport = activeTransport
         if (currentTransport != null && _sessionState.value.isActive) {
-            managerScope.launch {
-                runCatching {
-                    val disconnectArgs = JSONObject().apply {
-                        put("terminateDebuggee", true)
-                    }
-                    withTimeoutOrNull(1_500L) {
-                        currentTransport.sendRequest(
-                            "disconnect",
-                            disconnectArgs,
-                            timeoutMs = 1_500L
-                        )
-                    }
+            runCatching {
+                val disconnectArgs = JSONObject().apply { put("terminateDebuggee", true) }
+                withTimeoutOrNull(1_500L) {
+                    currentTransport.sendRequest("disconnect", disconnectArgs, timeoutMs = 1_500L)
                 }
-                cleanupResources()
             }
-        } else {
-            cleanupResources()
         }
+        cleanupResources()
         debuggerService()?.clearExecutionPosition()
         _threads.value = emptyList()
         _activeThreadId.value = null
@@ -514,7 +625,9 @@ object DapSessionManager {
         _activeFrame.value = null
         _scopes.value = emptyList()
         _variablesByRef.value = emptyMap()
-        if (_sessionState.value.isActive) {
+        if (resetToIdle) {
+            updateState(DapSessionState.IDLE, "Ready to debug")
+        } else if (_sessionState.value.isActive) {
             updateState(DapSessionState.TERMINATED, "Session stopped")
         }
     }
@@ -643,25 +756,52 @@ object DapSessionManager {
         }
     }
 
-    /**
-     * Opens a DAP transport using a language-plugin contributed [ContributedDapAdapter].
-     */
+    private fun buildTransport(
+        rawInput: java.io.InputStream,
+        output: java.io.OutputStream,
+        generation: Long,
+        closePrefix: String
+    ): DapTransport = DapTransport(
+        rawInput = rawInput,
+        output = output,
+        scope = managerScope,
+        onEvent = ::handleDapEvent,
+        onReverseRequest = ::handleReverseRequest,
+        onProtocolLog = { dir, json ->
+            if (_verboseProtocolLogs.value) {
+                appendConsole(DapOutputCategory.TELEMETRY, "$dir $json")
+            }
+        },
+        onClosed = { cause ->
+            if (sessionGeneration.get() == generation && _sessionState.value.isActive) {
+                if (cause != null) {
+                    appendConsole(DapOutputCategory.STDERR, "$closePrefix: ${cause.message}")
+                    updateState(DapSessionState.ERROR, cause.message ?: closePrefix)
+                } else {
+                    updateState(DapSessionState.TERMINATED, "Adapter connection closed")
+                }
+                debuggerService()?.clearExecutionPosition()
+            }
+        }
+    )
+
     private suspend fun openProviderTransport(
         project: Project,
         activeFile: File?,
-        config: DapLaunchConfig
+        config: DapLaunchConfig,
+        generation: Long
     ): DapTransport = withContext(Dispatchers.IO) {
         val providers = discoverProviders()
         val provider = providers.firstOrNull { it.id == config.providerId }
             ?: providers.firstOrNull { it.supports(project, activeFile) }
             ?: throw IllegalStateException(
                 "No DAP debugger provider installed for ${activeFile?.name ?: project.name}. " +
-                        "Install the corresponding language plugin (e.g. Python, C/C++, Rust, Java) or configure a custom adapter in Launch Config."
+                    "Install the corresponding language plugin (e.g. Python, C/C++, Rust, Java) or configure a custom adapter in Launch Config."
             )
 
         appendConsole(
             DapOutputCategory.CONSOLE,
-            "ℹ Connecting to language-contributed DAP provider '${provider.displayName}' (${provider.id})"
+            "Connecting to language-contributed DAP provider '${provider.displayName}' (${provider.id})"
         )
         val processService = pluginContext?.services?.get(IdeServices.TOOL_PROCESS)
         val connection = provider.openConnection(project, activeFile, processService)
@@ -674,10 +814,7 @@ object DapSessionManager {
                     BufferedReader(InputStreamReader(errStream)).useLines { lines ->
                         lines.forEach { line ->
                             if (line.isNotBlank()) {
-                                appendConsole(
-                                    DapOutputCategory.STDERR,
-                                    "[${provider.adapterType}] $line"
-                                )
+                                appendConsole(DapOutputCategory.STDERR, "[${provider.adapterType}] $line")
                             }
                         }
                     }
@@ -685,90 +822,49 @@ object DapSessionManager {
             }
         }
 
-        DapTransport(
-            rawInput = connection.inputStream,
-            output = connection.outputStream,
-            scope = managerScope,
-            onEvent = ::handleDapEvent,
-            onReverseRequest = ::handleReverseRequest,
-            onProtocolLog = { dir, json ->
-                if (_verboseProtocolLogs.value) {
-                    appendConsole(DapOutputCategory.TELEMETRY, "$dir $json")
-                }
-            },
-            onClosed = { cause ->
-                if (cause != null && _sessionState.value.isActive) {
-                    appendConsole(
-                        DapOutputCategory.STDERR,
-                        "DAP transport closed: ${cause.message}"
-                    )
-                }
-            }
-        )
+        buildTransport(connection.inputStream, connection.outputStream, generation, "DAP transport closed")
     }
 
-    /**
-     * Opens a custom user-defined stdio DAP adapter from `.cosmic/launch.json`.
-     */
     private suspend fun openCustomStdioTransport(
         project: Project,
-        config: DapLaunchConfig
-    ): DapTransport =
-        withContext(Dispatchers.IO) {
-            val ctx = pluginContext ?: throw IllegalStateException("PluginContext not initialized")
-            val processService = ctx.services.get(IdeServices.TOOL_PROCESS)
-                ?: throw IllegalStateException("ToolProcessService is unavailable")
+        config: DapLaunchConfig,
+        generation: Long
+    ): DapTransport = withContext(Dispatchers.IO) {
+        val ctx = pluginContext ?: throw IllegalStateException("PluginContext not initialized")
+        val processService = ctx.services.get(IdeServices.TOOL_PROCESS)
+            ?: throw IllegalStateException("ToolProcessService is unavailable")
 
-            val cmd = config.adapterCommand.takeIf { it.isNotBlank() }
-                ?: throw IllegalStateException("Custom stdio DAP configuration requires an adapterCommand")
-            val workDir = File(config.cwd).takeIf { it.exists() } ?: project.root
+        val cmd = config.adapterCommand.takeIf { it.isNotBlank() }
+            ?: throw IllegalStateException("Custom stdio DAP configuration requires an adapterCommand")
+        val workDir = File(config.cwd).takeIf { it.exists() } ?: project.root
 
-            val proc = processService.start(
-                CommandRequest(
-                    command = cmd,
-                    arguments = config.adapterArgs,
-                    workingDirectory = workDir,
-                    environment = config.env
-                ),
-                redirectErrorStream = false
-            )
-            activeProcess = proc
+        val proc = processService.start(
+            CommandRequest(
+                command = cmd,
+                arguments = config.adapterArgs,
+                workingDirectory = workDir,
+                environment = config.env
+            ),
+            redirectErrorStream = false
+        )
+        activeProcess = proc
 
-            managerScope.launch(Dispatchers.IO) {
-                runCatching {
-                    BufferedReader(InputStreamReader(proc.errorStream)).useLines { lines ->
-                        lines.forEach { line ->
-                            if (line.isNotBlank()) {
-                                appendConsole(DapOutputCategory.STDERR, "[adapter] $line")
-                            }
+        managerScope.launch(Dispatchers.IO) {
+            runCatching {
+                BufferedReader(InputStreamReader(proc.errorStream)).useLines { lines ->
+                    lines.forEach { line ->
+                        if (line.isNotBlank()) {
+                            appendConsole(DapOutputCategory.STDERR, "[adapter] $line")
                         }
                     }
                 }
             }
-
-            DapTransport(
-                rawInput = proc.inputStream,
-                output = proc.outputStream,
-                scope = managerScope,
-                onEvent = ::handleDapEvent,
-                onReverseRequest = ::handleReverseRequest,
-                onProtocolLog = { dir, json ->
-                    if (_verboseProtocolLogs.value) {
-                        appendConsole(DapOutputCategory.TELEMETRY, "$dir $json")
-                    }
-                },
-                onClosed = { cause ->
-                    if (cause != null && _sessionState.value.isActive) {
-                        appendConsole(
-                            DapOutputCategory.STDERR,
-                            "DAP transport closed: ${cause.message}"
-                        )
-                    }
-                }
-            )
         }
 
-    private suspend fun openSocketTransport(config: DapLaunchConfig): DapTransport =
+        buildTransport(proc.inputStream, proc.outputStream, generation, "DAP transport closed")
+    }
+
+    private suspend fun openSocketTransport(config: DapLaunchConfig, generation: Long): DapTransport =
         withContext(Dispatchers.IO) {
             val socket = Socket()
             socket.connect(InetSocketAddress(config.host, config.port), 5_000)
@@ -777,23 +873,7 @@ object DapSessionManager {
                 DapOutputCategory.CONSOLE,
                 "Connected to remote DAP server at ${config.host}:${config.port}"
             )
-            DapTransport(
-                rawInput = socket.getInputStream(),
-                output = socket.getOutputStream(),
-                scope = managerScope,
-                onEvent = ::handleDapEvent,
-                onReverseRequest = ::handleReverseRequest,
-                onProtocolLog = { dir, json ->
-                    if (_verboseProtocolLogs.value) {
-                        appendConsole(DapOutputCategory.TELEMETRY, "$dir $json")
-                    }
-                },
-                onClosed = { cause ->
-                    if (cause != null && _sessionState.value.isActive) {
-                        appendConsole(DapOutputCategory.STDERR, "Socket closed: ${cause.message}")
-                    }
-                }
-            )
+            buildTransport(socket.getInputStream(), socket.getOutputStream(), generation, "Socket closed")
         }
 
     private suspend fun syncAllBreakpoints(project: Project) {
@@ -878,7 +958,7 @@ object DapSessionManager {
                 val threadId = body?.optInt("threadId", 1) ?: 1
                 _activeThreadId.value = threadId
                 updateState(DapSessionState.PAUSED, "Paused on $reason (thread #$threadId)")
-                appendConsole(DapOutputCategory.CONSOLE, "⏸ Paused on $reason (thread #$threadId)")
+                appendConsole(DapOutputCategory.CONSOLE, "Paused on $reason (thread #$threadId)")
                 fetchThreadsAndStack(threadId)
             }
 
@@ -905,12 +985,27 @@ object DapSessionManager {
                 } else {
                     "Debug session terminated"
                 }
-                appendConsole(DapOutputCategory.CONSOLE, "⏹ $msg")
+                appendConsole(DapOutputCategory.CONSOLE, msg)
                 debuggerService()?.clearExecutionPosition()
                 updateState(DapSessionState.TERMINATED, msg)
-                cleanupResources()
+                managerScope.launch {
+                    sessionMutex.withLock { stopSessionLocked(resetToIdle = false) }
+                }
             }
         }
+    }
+
+    private suspend fun confirmReverseRequest(title: String, message: String): Boolean {
+        val ui = pluginContext?.services?.get(org.cosmicide.project.IdeServices.USER_INTERACTION) ?: return false
+        return runCatching {
+            ui.confirm(
+                title = title,
+                message = message,
+                confirmLabel = "Allow",
+                cancelLabel = "Block",
+                destructive = true
+            )
+        }.getOrDefault(false)
     }
 
     private suspend fun handleReverseRequest(
@@ -928,18 +1023,43 @@ object DapSessionManager {
                 }
             }
             if (cmdList.isNotEmpty()) {
+                val cmdDisplay = cmdList.joinToString(" ")
+                val allowed = confirmReverseRequest("Run in Terminal", "Allow debug adapter to run:\n$cmdDisplay")
+                if (!allowed) {
+                    appendConsole(DapOutputCategory.STDERR, "Blocked runInTerminal request: $cmdDisplay")
+                    return JSONObject()
+                }
                 val ctx = pluginContext
                 val procService = ctx?.services?.get(IdeServices.TOOL_PROCESS)
                 if (procService != null) {
-                    procService.start(
+                    val projectRoot = activeProject()?.root?.canonicalFile
+                    val resolvedCwd = if (cwd.isNotBlank() && projectRoot != null) {
+                        val candidate = File(cwd).canonicalFile
+                        if (candidate.isDirectory && candidate.toPath().startsWith(projectRoot.toPath())) candidate else projectRoot
+                    } else {
+                        projectRoot ?: File(".")
+                    }
+                    val proc = procService.start(
                         CommandRequest(
                             command = cmdList.first(),
                             arguments = cmdList.drop(1),
-                            workingDirectory = File(cwd).takeIf { it.exists() }
-                                ?: activeProject()?.root ?: File(".")
+                            workingDirectory = resolvedCwd
                         ),
                         redirectErrorStream = true
                     )
+                    extraProcesses.removeAll { !it.isAlive }
+                    extraProcesses.add(proc)
+                    managerScope.launch(Dispatchers.IO) {
+                        runCatching {
+                            BufferedReader(InputStreamReader(proc.inputStream)).useLines { lines ->
+                                lines.forEach { line ->
+                                    if (line.isNotBlank()) {
+                                        appendConsole(DapOutputCategory.STDOUT, line)
+                                    }
+                                }
+                            }
+                        }
+                    }
                     return JSONObject()
                 }
             }
@@ -1042,12 +1162,18 @@ object DapSessionManager {
         val sourcePath = frame.sourcePath
         if (sourcePath != null) {
             val sourceFile = File(sourcePath)
-            val lines = getFileLines(sourceFile)
-            val inlineMap = computeInlineValuesForSource(
-                sourceLines = lines,
-                stoppedEditorLine = frame.editorLine,
-                variables = allVarsForInline
-            )
+            val showInline =
+                pluginContext?.settings?.getBoolean(SETTING_SHOW_INLINE_VALUES, true) ?: true
+            val inlineMap = if (showInline) {
+                val lines = withContext(Dispatchers.IO) { getFileLines(sourceFile) }
+                computeInlineValuesForSource(
+                    sourceLines = lines,
+                    stoppedEditorLine = frame.editorLine,
+                    variables = allVarsForInline
+                )
+            } else {
+                emptyMap()
+            }
             debuggerService()?.setExecutionPosition(
                 EditorExecutionPosition(
                     projectRoot = activeProject()?.root,
@@ -1133,14 +1259,18 @@ object DapSessionManager {
         sourcePath: String? = null,
         line: Int? = null
     ) {
-        val current = _consoleEntries.value
-        val next = (current + DapOutputEntry(
+        val maxLines =
+            (pluginContext?.settings?.getInt(SETTING_MAX_CONSOLE_LINES, 500) ?: 500)
+                .coerceIn(100, 2000)
+        val entry = DapOutputEntry(
             category = category,
             text = text,
             sourcePath = sourcePath,
             line = line
-        )).takeLast(500)
-        _consoleEntries.value = next
+        )
+        _consoleEntries.update { current ->
+            (current + entry).takeLast(maxLines)
+        }
     }
 
     private fun cleanupResources() {
@@ -1150,9 +1280,14 @@ object DapSessionManager {
         activeProviderConnection = null
         runCatching { activeProcess?.destroyForcibly() }
         activeProcess = null
+        for (proc in extraProcesses) {
+            runCatching { proc.destroyForcibly() }
+        }
+        extraProcesses.clear()
         runCatching { activeSocket?.close() }
         activeSocket = null
         initializedSignal = null
+        _sessionProjectPath.value = null
     }
 
     /**
@@ -1173,14 +1308,13 @@ object DapSessionManager {
         val result = mutableMapOf<Int, String>()
         val startLine = (stoppedEditorLine - 25).coerceAtLeast(0)
         val endLine = (stoppedEditorLine + 5).coerceAtMost(sourceLines.lastIndex)
-        val tokenRegex = Regex("\\b[A-Za-z_][A-Za-z0-9_]*\\b")
 
         for (lineIdx in startLine..endLine) {
             val rawLine = sourceLines[lineIdx]
             val codePart = rawLine.substringBefore("//").substringBefore("#")
             if (codePart.isBlank()) continue
             val matchedPairs = LinkedHashSet<String>()
-            for (match in tokenRegex.findAll(codePart)) {
+            for (match in TOKEN_REGEX.findAll(codePart)) {
                 val ident = match.value
                 val variable = varMap[ident] ?: continue
                 val conciseVal = variable.value.replace("\n", " ").let {

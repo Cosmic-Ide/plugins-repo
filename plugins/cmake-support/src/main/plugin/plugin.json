@@ -35,6 +35,7 @@
     "project.commands",
     "project.tasks",
     "project.run",
+    "editor.events",
     "editor.intelligence",
     "commands.register",
     "terminal.open",

@@ -157,6 +157,13 @@ data class DapLaunchConfig(
         env.forEach { (k, v) -> envObj.put(k, v) }
         put("env", envObj)
         put("stopOnEntry", stopOnEntry)
+        if (extraLaunchArgs.isNotEmpty()) {
+            val extraObj = JSONObject()
+            extraLaunchArgs.forEach { (k, v) ->
+                if (v != null) extraObj.put(k, v)
+            }
+            put("extraLaunchArgs", extraObj)
+        }
     }
 
     fun resolveVariables(projectRoot: File, activeFile: File?): DapLaunchConfig {
@@ -182,7 +189,10 @@ data class DapLaunchConfig(
             program = expand(program),
             programArgs = programArgs.map(::expand),
             cwd = expand(cwd),
-            env = env.mapValues { (_, v) -> expand(v) }
+            env = env.mapValues { (_, v) -> expand(v) },
+            extraLaunchArgs = extraLaunchArgs.mapValues { (_, v) ->
+                if (v is String) expand(v) else v
+            }
         )
     }
 
@@ -231,6 +241,15 @@ data class DapLaunchConfig(
                     envMap[k] = envObj.optString(k, "")
                 }
             }
+            val extraObj = obj.optJSONObject("extraLaunchArgs")
+            val extraMap = mutableMapOf<String, Any?>()
+            if (extraObj != null) {
+                val keys = extraObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    extraMap[k] = extraObj.opt(k)
+                }
+            }
             val providerId = obj.optString("providerId", "").takeIf { it.isNotBlank() }
             val defaultTransport = if (providerId != null) "provider" else "stdio"
             return DapLaunchConfig(
@@ -252,7 +271,8 @@ data class DapLaunchConfig(
                 programArgs = progArgs,
                 cwd = obj.optString("cwd", "\${workspaceFolder}"),
                 env = envMap,
-                stopOnEntry = obj.optBoolean("stopOnEntry", false)
+                stopOnEntry = obj.optBoolean("stopOnEntry", false),
+                extraLaunchArgs = extraMap
             )
         }
 

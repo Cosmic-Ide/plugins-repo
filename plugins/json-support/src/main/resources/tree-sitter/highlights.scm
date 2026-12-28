@@ -1,35 +1,16 @@
-; JSON & JSONC Tree-sitter highlighting queries
+(pair
+  key: (_) @string.special.key)
 
-; Literals
-[
-  "true"
-  "false"
-] @boolean
-
-"null" @constant.builtin
-
-; Object keys
-(pair key: (string) @property)
-
-; Strings
 (string) @string
-(escape_sequence) @string.escape
 
-; Numbers
 (number) @number
 
-; Comments (JSONC / JSON5)
+[
+  (null)
+  (true)
+  (false)
+] @constant.builtin
+
+(escape_sequence) @escape
+
 (comment) @comment
-
-; Punctuation
-[
-  "{"
-  "}"
-  "["
-  "]"
-] @punctuation.bracket
-
-[
-  ":"
-  ","
-] @punctuation.delimiter

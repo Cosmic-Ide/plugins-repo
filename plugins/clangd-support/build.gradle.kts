@@ -16,7 +16,22 @@ android {
         targetSdk = 37
         versionCode = 1
         versionName = "1.0.0"
+
+        externalNativeBuild {
+            cmake {
+                abiFilters += listOf("arm64-v8a")
+            }
+        }
     }
+
+    externalNativeBuild {
+        cmake {
+            version = "4.1.2"
+            path = file("src/main/cpp/CMakeLists.txt")
+        }
+    }
+
+    ndkVersion = "30.0.16248370"
 
     buildTypes {
         release {
@@ -49,7 +64,6 @@ android {
 
 dependencies {
     compileOnly("org.invokevirtual.cosmicide:ide-api:3.0.1-SNAPSHOT")
-    compileOnly(files("../../../Cosmic-IDE/core/editor/build/outputs/aar/editor-debug.aar"))
     compileOnly(kotlin("stdlib"))
 }
 

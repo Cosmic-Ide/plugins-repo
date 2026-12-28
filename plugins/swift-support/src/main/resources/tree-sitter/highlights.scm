@@ -1,130 +1,339 @@
-; Keywords
 [
-  "actor"
-  "any"
-  "as"
-  "async"
-  "await"
-  "break"
-  "case"
-  "catch"
-  "class"
-  "continue"
-  "default"
-  "defer"
-  "deinit"
-  "do"
-  "else"
-  "enum"
-  "extension"
-  "fallthrough"
-  "fileprivate"
-  "final"
-  "for"
+  "."
+  ";"
+  ":"
+  ","
+] @punctuation.delimiter
+
+[
+  "("
+  ")"
+  "["
+  "]"
+  "{"
+  "}"
+] @punctuation.bracket
+
+; Identifiers
+(type_identifier) @type
+
+[
+  (self_expression)
+  (super_expression)
+] @variable.builtin
+
+; Declarations
+[
   "func"
-  "get"
-  "guard"
-  "if"
-  "import"
-  "in"
-  "indirect"
-  "infix"
-  "init"
-  "inout"
-  "internal"
-  "is"
-  "isolated"
-  "lazy"
-  "let"
-  "mutating"
-  "nonisolated"
-  "nonmutating"
-  "open"
-  "operator"
-  "optional"
-  "override"
-  "postfix"
-  "prefix"
-  "private"
+  "deinit"
+] @keyword.function
+
+[
+  (visibility_modifier)
+  (member_modifier)
+  (function_modifier)
+  (property_modifier)
+  (parameter_modifier)
+  (inheritance_modifier)
+  (mutation_modifier)
+] @keyword.modifier
+
+(simple_identifier) @variable
+
+(function_declaration
+  (simple_identifier) @function.method)
+
+(protocol_function_declaration
+  name: (simple_identifier) @function.method)
+
+(init_declaration
+  "init" @constructor)
+
+(parameter
+  external_name: (simple_identifier) @variable.parameter)
+
+(parameter
+  name: (simple_identifier) @variable.parameter)
+
+(type_parameter
+  (type_identifier) @variable.parameter)
+
+(inheritance_constraint
+  (identifier
+    (simple_identifier) @variable.parameter))
+
+(equality_constraint
+  (identifier
+    (simple_identifier) @variable.parameter))
+
+[
   "protocol"
-  "public"
-  "repeat"
+  "extension"
+  "indirect"
+  "nonisolated"
+  "override"
+  "convenience"
   "required"
-  "rethrows"
-  "return"
-  "self"
-  "Self"
-  "set"
   "some"
-  "static"
-  "struct"
-  "subscript"
-  "super"
-  "switch"
-  "throws"
-  "try"
-  "typealias"
-  "unowned"
-  "var"
+  "any"
   "weak"
-  "where"
-  "while"
-  "willSet"
+  "unowned"
   "didSet"
+  "willSet"
+  "subscript"
+  "let"
+  "var"
+  (throws)
+  (where_keyword)
+  (getter_specifier)
+  (setter_specifier)
+  (modify_specifier)
+  (else)
+  (as_operator)
 ] @keyword
 
 [
-  "true"
-  "false"
-] @boolean
+  "enum"
+  "struct"
+  "class"
+  "typealias"
+] @keyword.type
 
-"nil" @constant.builtin
+[
+  "async"
+  "await"
+] @keyword.coroutine
 
-; Types
-(type_identifier) @type
-(user_type (type_identifier) @type)
+(unsafe_expression
+  "unsafe" @keyword)
 
-; Annotations / Attributes
-(attribute (user_type (type_identifier) @annotation))
+(shebang_line) @keyword.directive
 
-; Functions & Calls
-(function_declaration (simple_identifier) @function)
-(call_expression (simple_identifier) @function.call)
-(call_expression (navigation_expression (simple_identifier) @function.call))
+(class_body
+  (property_declaration
+    (pattern
+      (simple_identifier) @variable.member)))
+
+(protocol_property_declaration
+  (pattern
+    (simple_identifier) @variable.member))
+
+(navigation_expression
+  (navigation_suffix
+    (simple_identifier) @variable.member))
+
+(value_argument
+  name: (value_argument_label
+    (simple_identifier) @variable.member))
+
+(import_declaration
+  "import" @keyword.import)
+
+(enum_entry
+  "case" @keyword)
+
+(modifiers
+  (attribute
+    "@" @attribute
+    (user_type
+      (type_identifier) @attribute)))
+
+; Function calls
+(call_expression
+  (simple_identifier) @function.call) ; foo()
+
+(call_expression
+  ; foo.bar.baz(): highlight the baz()
+  (navigation_expression
+    (navigation_suffix
+      (simple_identifier) @function.call)))
+
+(call_expression
+  (prefix_expression
+    (simple_identifier) @function.call)) ; .foo()
+
+((navigation_expression
+  (simple_identifier) @type) ; SomeType.method(): highlight SomeType as a type
+  (#match? @type "^[A-Z]"))
+
+(directive) @keyword.directive
+
+; See https://docs.swift.org/swift-book/documentation/the-swift-programming-language/lexicalstructure/#Keywords-and-Punctuation
+[
+  (diagnostic)
+  (availability_condition)
+  (playground_literal)
+  (key_path_string_expression)
+  (selector_expression)
+  (external_macro_definition)
+] @function.macro
+
+(special_literal) @constant.macro
+
+; Statements
+(for_statement
+  "for" @keyword.repeat)
+
+(for_statement
+  "in" @keyword.repeat)
+
+[
+  "while"
+  "repeat"
+  "continue"
+  "break"
+] @keyword.repeat
+
+(guard_statement
+  "guard" @keyword.conditional)
+
+(if_statement
+  "if" @keyword.conditional)
+
+(switch_statement
+  "switch" @keyword.conditional)
+
+(switch_entry
+  "case" @keyword)
+
+(switch_entry
+  "fallthrough" @keyword)
+
+(switch_entry
+  (default_keyword) @keyword)
+
+"return" @keyword.return
+
+(ternary_expression
+  [
+    "?"
+    ":"
+  ] @keyword.conditional.ternary)
+
+[
+  (try_operator)
+  "do"
+  (throw_keyword)
+  (catch_keyword)
+] @keyword.exception
+
+(statement_label) @label
 
 ; Comments
 [
   (comment)
   (multiline_comment)
-] @comment
+] @comment @spell
 
-; Strings
+((comment) @comment.documentation
+  (#match? @comment.documentation "^///[^/]"))
+
+((comment) @comment.documentation
+  (#match? @comment.documentation "^///$"))
+
+((multiline_comment) @comment.documentation
+  (#match? @comment.documentation "^/[*][*][^*].*[*]/$"))
+
+; String literals
+(line_str_text) @string
+
+(str_escaped_char) @string.escape
+
+(multi_line_str_text) @string
+
+(raw_str_part) @string
+
+(raw_str_end_part) @string
+
+(line_string_literal
+  [
+    "\\("
+    ")"
+  ] @punctuation.special)
+
+(multi_line_string_literal
+  [
+    "\\("
+    ")"
+  ] @punctuation.special)
+
+(raw_str_interpolation
+  [
+    (raw_str_interpolation_start)
+    ")"
+  ] @punctuation.special)
+
 [
-  (line_string_literal)
-  (multi_line_string_literal)
+  "\""
+  "\"\"\""
 ] @string
-(string_interpolation) @string.special
 
-; Numbers
+; Lambda literals
+(lambda_literal
+  "in" @keyword.operator)
+
+; Basic literals
 [
   (integer_literal)
-  (real_literal)
   (hex_literal)
-  (octal_literal)
-  (binary_literal)
+  (oct_literal)
+  (bin_literal)
 ] @number
 
-; Parameters & Properties
-(parameter (simple_identifier) @variable.parameter)
-(navigation_expression (simple_identifier) @property)
+(real_literal) @number.float
+
+(boolean_literal) @boolean
+
+(nil_literal) @constant.builtin
+
+(wildcard_pattern) @character.special
+
+; Regex literals
+(regex_literal) @string.regexp
 
 ; Operators
+(custom_operator) @operator
+
 [
-  "+" "-" "*" "/" "%" "=" "+=" "-=" "*=" "/="
-  "==" "!=" "<" "<=" ">" ">=" "&&" "||" "!"
-  "..." "..<" "->" "??" "?" ":"
+  "+"
+  "-"
+  "*"
+  "/"
+  "%"
+  "="
+  "+="
+  "-="
+  "*="
+  "/="
+  "<"
+  ">"
+  "<<"
+  ">>"
+  "<="
+  ">="
+  "++"
+  "--"
+  "^"
+  "&"
+  "&&"
+  "|"
+  "||"
+  "~"
+  "%="
+  "!="
+  "!=="
+  "=="
+  "==="
+  "?"
+  "??"
+  "->"
+  "..<"
+  "..."
+  (bang)
 ] @operator
 
-; Delimiters
-[ ";" "," "." ] @punctuation.delimiter
-[ "(" ")" "[" "]" "{" "}" ] @punctuation.bracket
+(type_arguments
+  [
+    "<"
+    ">"
+  ] @punctuation.bracket)

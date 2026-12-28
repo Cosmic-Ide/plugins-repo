@@ -1,0 +1,3 @@
+Repository: https://github.com/tree-sitter/tree-sitter-scala
+Commit: 5bcbc364dd22214a2b7266da7fb9f8150846845a (master)
+Generated parser sources copied from src/.

@@ -1,6 +1,8 @@
 package org.cosmicide.plugins.dap
 
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.withContext
 import org.cosmicide.command.IdeCommand
 import org.cosmicide.command.registerCommands
 import org.cosmicide.editor.EditorAction
@@ -16,6 +18,7 @@ import org.cosmicide.editor.EditorTextActionProvider
 import org.cosmicide.editor.subscribeEditorSession
 import org.cosmicide.plugin.api.CosmicPlugin
 import org.cosmicide.plugin.api.PluginContext
+import org.cosmicide.plugin.api.PluginSetupAction
 import org.cosmicide.plugin.api.plugin
 import org.cosmicide.plugin.api.register
 import org.cosmicide.plugins.dap.protocol.DapSessionState
@@ -43,7 +46,17 @@ import java.io.File
  * via the inter-plugin `ExtensionPoint("org.cosmicide.dap.adapterProvider", Map::class.java)`
  * and `PluginEvents` topic `"dap.adapter.register"`.
  */
-class DapPlugin : CosmicPlugin by plugin(id = PLUGIN_ID) {
+class DapPlugin : CosmicPlugin by plugin(
+    id = PLUGIN_ID,
+    setupActions = listOf(
+        PluginSetupAction(
+            id = "org.cosmicide.plugins.dap.installAdapters",
+            label = "Install Debug Adapters (GDB, LLDB, debugpy, Delve)",
+            command = "pacman -Sy --needed --noconfirm gdb lldb python-debugpy delve",
+            description = "Install common DAP debuggers for C/C++, Rust, Zig, Swift, Python, and Go."
+        )
+    )
+) {
 
     override fun activate(context: PluginContext) {
         DapSessionManager.init(context)
@@ -195,11 +208,13 @@ class DapPlugin : CosmicPlugin by plugin(id = PLUGIN_ID) {
                     isEnabled = { it.project != null }
                 ) { ctx ->
                     val project = ctx.project ?: return@IdeCommand
-                    val launchFile = DapLaunchConfigStore.ensureDefaultLaunchJson(
-                        project,
-                        ctx.activeFile,
-                        DapSessionManager.discoverProviders()
-                    )
+                    val launchFile = withContext(Dispatchers.IO) {
+                        DapLaunchConfigStore.ensureDefaultLaunchJson(
+                            project,
+                            ctx.activeFile,
+                            DapSessionManager.discoverProviders()
+                        )
+                    }
                     DapSessionManager.reloadProjectConfigs(project, ctx.activeFile)
                     ctx.openFile(launchFile, 0, 0)
                 }
@@ -210,9 +225,47 @@ class DapPlugin : CosmicPlugin by plugin(id = PLUGIN_ID) {
         context.registerSettingsSchema(
             id = "org.cosmicide.plugins.dap.settings",
             label = "Visual Debugger (DAP)",
-            description = "Configure Debug Adapter Protocol logging and diagnostics"
+            description = "Configure Debug Adapter Protocol behavior, console limits, and diagnostics"
         ) {
-            section("Protocol & Diagnostics") {
+            section("Session & Editor") {
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = DapSessionManager.SETTING_AUTO_OPEN_DEBUGGER,
+                        title = "Auto-open Debugger panel on launch",
+                        summary = "Open the bottom Debugger tool window when a debug session starts",
+                        defaultValue = true
+                    )
+                )
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = DapSessionManager.SETTING_STOP_ON_ENTRY_DEFAULT,
+                        title = "Stop on entry by default",
+                        summary = "Pause execution at the entry point for all launch configurations",
+                        defaultValue = false
+                    )
+                )
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = DapSessionManager.SETTING_SHOW_INLINE_VALUES,
+                        title = "Show inline variable values",
+                        summary = "Annotate active lines with variable values while paused",
+                        defaultValue = true
+                    )
+                )
+            }
+            section("Protocol & Console") {
+                add(
+                    PluginSettingSpec.IntSlider(
+                        key = DapSessionManager.SETTING_MAX_CONSOLE_LINES,
+                        title = "Max debug console entries",
+                        summary = "Maximum lines retained in the Debug Console buffer",
+                        defaultValue = 500,
+                        minValue = 100,
+                        maxValue = 2000,
+                        step = 100,
+                        unitSuffix = " lines"
+                    )
+                )
                 add(
                     PluginSettingSpec.Toggle(
                         key = DapSessionManager.SETTING_VERBOSE_PROTOCOL_LOGS,
@@ -228,14 +281,21 @@ class DapPlugin : CosmicPlugin by plugin(id = PLUGIN_ID) {
         context.registerStatusBarItem(
             id = "org.cosmicide.plugins.dap.statusBar",
             displayName = "DAP Debugger Status"
-        ) { _ ->
+        ) { statusContext ->
+            val projectRoot = runCatching {
+                statusContext.project.root.canonicalFile.absolutePath
+            }.getOrElse { statusContext.project.root.absolutePath }
             combine(
                 DapSessionManager.sessionState,
+                DapSessionManager.sessionProjectPath,
                 DapSessionManager.breakpointsFlow()
-            ) { state, bpMap ->
-                val bpCount = bpMap.values.sumOf { it.size }
+            ) { state, sessionProjectRoot, bpMap ->
+                val isCurrentProjectSession = sessionProjectRoot == projectRoot
+                val bpCount = bpMap.entries.sumOf { (path, list) ->
+                    if (path.startsWith(projectRoot)) list.size else 0
+                }
                 when {
-                    state == DapSessionState.PAUSED -> StatusBarItem(
+                    isCurrentProjectSession && state == DapSessionState.PAUSED -> StatusBarItem(
                         id = "dap.status",
                         text = "DAP · Paused",
                         icon = "bug",
@@ -246,7 +306,7 @@ class DapPlugin : CosmicPlugin by plugin(id = PLUGIN_ID) {
                         onClick = { DapSessionManager.openToolWindowTab(DapSessionManager.TOOL_WINDOW_TAB_ID) }
                     )
 
-                    state == DapSessionState.RUNNING || state == DapSessionState.INITIALIZING -> StatusBarItem(
+                    isCurrentProjectSession && (state == DapSessionState.RUNNING || state == DapSessionState.INITIALIZING) -> StatusBarItem(
                         id = "dap.status",
                         text = "DAP · ${state.label}",
                         icon = "bug",
@@ -274,10 +334,6 @@ class DapPlugin : CosmicPlugin by plugin(id = PLUGIN_ID) {
         }
 
         context.logger.info("DAP Visual Debugger core plugin activated (consuming language DapServerProviders)")
-    }
-
-    override fun deactivate() {
-        DapSessionManager.shutdown()
     }
 
     companion object {
@@ -312,7 +368,8 @@ private object DapEditorActionProvider : EditorActionProvider {
                     id = "org.cosmicide.plugins.dap.action.toggleBp",
                     label = "Toggle Breakpoint at Cursor",
                     description = "Toggle a DAP line breakpoint at the current editor cursor line",
-                    placement = EditorActionPlacement.OVERFLOW
+                    placement = EditorActionPlacement.OVERFLOW,
+                    group = "Debug"
                 ) { ctx ->
                     val target = ctx.file ?: return@EditorAction
                     val line = DapSessionManager.getCursorLine(target) ?: 0
@@ -326,7 +383,8 @@ private object DapEditorActionProvider : EditorActionProvider {
                 id = "org.cosmicide.plugins.dap.action.openPanel",
                 label = "Open Debugger Panel",
                 description = "Open the bottom DAP Visual Debugger tool window",
-                placement = EditorActionPlacement.OVERFLOW
+                placement = EditorActionPlacement.OVERFLOW,
+                group = "Debug"
             ) { _ ->
                 DapSessionManager.openToolWindowTab(DapSessionManager.TOOL_WINDOW_TAB_ID)
             }
@@ -337,7 +395,8 @@ private object DapEditorActionProvider : EditorActionProvider {
                 id = "org.cosmicide.plugins.dap.action.openFullScreen",
                 label = "Open Full-Screen Visual Debugger",
                 description = "Navigate to the dedicated DAP Visual Debugger workspace screen",
-                placement = EditorActionPlacement.OVERFLOW
+                placement = EditorActionPlacement.OVERFLOW,
+                group = "Debug"
             ) { ctx ->
                 ctx.navigateToPluginScreen(DapPluginScreenProvider.screenId)
             }
@@ -348,15 +407,21 @@ private object DapEditorActionProvider : EditorActionProvider {
                 id = "org.cosmicide.plugins.dap.action.generateLaunchJson",
                 label = "Configure DAP launch.json",
                 description = "Create or open .cosmic/launch.json for custom DAP adapter settings",
-                placement = EditorActionPlacement.OVERFLOW
+                placement = EditorActionPlacement.OVERFLOW,
+                group = "Debug"
             ) { ctx ->
-                val launchFile = DapLaunchConfigStore.ensureDefaultLaunchJson(
-                    ctx.project,
-                    ctx.file,
-                    DapSessionManager.discoverProviders()
-                )
-                DapSessionManager.reloadProjectConfigs(ctx.project, ctx.file)
-                DapSessionManager.navigateTo(launchFile, 0, 0)
+                DapSessionManager.openToolWindowTab(DapSessionManager.TOOL_WINDOW_TAB_ID)
+                val targetProject = ctx.project
+                val targetFile = ctx.file
+                Thread {
+                    val launchFile = DapLaunchConfigStore.ensureDefaultLaunchJson(
+                        targetProject,
+                        targetFile,
+                        DapSessionManager.discoverProviders()
+                    )
+                    DapSessionManager.reloadProjectConfigsAsync(targetProject, targetFile)
+                    DapSessionManager.navigateTo(launchFile, 0, 0)
+                }.apply { isDaemon = true; start() }
             }
         )
 

@@ -4,6 +4,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -14,6 +15,7 @@ import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.EOFException
+import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.charset.StandardCharsets
@@ -39,11 +41,18 @@ class DapTransport(
     private val seqGenerator = AtomicInteger(1)
     private val writeMutex = Mutex()
     private val pendingRequests = ConcurrentHashMap<Int, CompletableDeferred<JSONObject>>()
+    private val eventChannel = Channel<Pair<String, JSONObject?>>(Channel.UNLIMITED)
     private val closed = AtomicBoolean(false)
     private var readerJob: Job? = null
+    private var eventJob: Job? = null
 
     fun start() {
         if (readerJob != null) return
+        eventJob = scope.launch(Dispatchers.IO) {
+            for ((eventName, body) in eventChannel) {
+                runCatching { onEvent(eventName, body) }
+            }
+        }
         readerJob = scope.launch(Dispatchers.IO) {
             var error: Throwable? = null
             try {
@@ -126,7 +135,7 @@ class DapTransport(
         }
     }
 
-    private suspend fun dispatchIncoming(message: JSONObject) {
+    private fun dispatchIncoming(message: JSONObject) {
         when (message.optString("type")) {
             "response" -> {
                 val requestSeq = message.optInt("request_seq", -1)
@@ -138,9 +147,7 @@ class DapTransport(
                 val eventName = message.optString("event", "")
                 val body = message.optJSONObject("body")
                 if (eventName.isNotEmpty()) {
-                    scope.launch {
-                        runCatching { onEvent(eventName, body) }
-                    }
+                    eventChannel.trySend(eventName to body)
                 }
             }
 
@@ -148,7 +155,7 @@ class DapTransport(
                 val reqSeq = message.optInt("seq", -1)
                 val command = message.optString("command", "")
                 val args = message.optJSONObject("arguments")
-                scope.launch {
+                scope.launch(Dispatchers.IO) {
                     runCatching {
                         val respBody = onReverseRequest(reqSeq, command, args)
                         sendResponse(reqSeq, command, success = true, body = respBody)
@@ -178,6 +185,8 @@ class DapTransport(
             deferred.completeExceptionally(cancelException)
         }
         pendingRequests.clear()
+        eventChannel.close()
+        eventJob?.cancel()
         runCatching { input.close() }
         runCatching { output.close() }
         readerJob?.cancel()
@@ -185,9 +194,8 @@ class DapTransport(
     }
 
     companion object {
-        /**
-         * Formats a JSON payload string into a valid DAP `Content-Length` wire frame.
-         */
+        private const val MAX_FRAME_BYTES = 16 * 1024 * 1024
+
         fun formatFrame(jsonPayload: String): ByteArray {
             val payloadBytes = jsonPayload.toByteArray(StandardCharsets.UTF_8)
             val headerBytes =
@@ -195,9 +203,6 @@ class DapTransport(
             return headerBytes + payloadBytes
         }
 
-        /**
-         * Reads the next `Content-Length` framed JSON message from [stream], or returns `null` on EOF.
-         */
         fun readNextFrame(stream: InputStream): String? {
             var contentLength = -1
             while (true) {
@@ -216,6 +221,9 @@ class DapTransport(
                 }
             }
             if (contentLength < 0) return null
+            if (contentLength > MAX_FRAME_BYTES) {
+                throw IOException("DAP frame Content-Length exceeds 16 MB limit: $contentLength")
+            }
 
             val buffer = ByteArray(contentLength)
             var totalRead = 0

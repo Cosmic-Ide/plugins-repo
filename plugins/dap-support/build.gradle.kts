@@ -62,6 +62,8 @@ dependencies {
     compileOnly(kotlin("stdlib"))
     compileOnly("androidx.activity:activity-compose:1.13.0")
     compileOnly("androidx.compose.material3:material3:1.5.0-beta02")
+    compileOnly("androidx.compose.material:material-icons-core:1.7.8")
+    compileOnly("androidx.compose.material:material-icons-extended:1.7.8")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20231013")
     testImplementation("org.invokevirtual.cosmicide:ide-api:3.0.1-SNAPSHOT")

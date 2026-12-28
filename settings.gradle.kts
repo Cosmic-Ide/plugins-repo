@@ -49,4 +49,7 @@ include(":plugins:flutter-support")
 include(":plugins:vnc-support")
 include(":plugins:dap-support")
 include(":plugins:http-support")
+include(":plugins:kotlin-support")
+include(":plugins:git-support")
+include(":plugins:ai-agent-support")
 

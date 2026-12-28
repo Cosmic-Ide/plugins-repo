@@ -1,6 +1,8 @@
 package org.cosmicide.plugins.maven
 
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 import org.cosmicide.command.IdeCommand
 import org.cosmicide.command.registerCommands
 import org.cosmicide.core.editor.completion.CompletionItem
@@ -68,17 +70,12 @@ class MavenPlugin : CosmicPlugin by plugin(
         )
     )
 ) {
-    // Store reference to task provider for cache management
-    private var taskProvider: MavenProjectTaskProvider? = null
-
     override fun activate(context: PluginContext) {
         val commandService = context.services.require(IdeServices.COMMAND_EXECUTION)
 
-        val mavenTaskProvider = MavenProjectTaskProvider()
-        taskProvider = mavenTaskProvider
+        val mavenTaskProvider = MavenProjectTaskProvider(context)
         context.registerDisposable {
             mavenTaskProvider.clearAll()
-            taskProvider = null
         }
 
         context.register(
@@ -93,7 +90,7 @@ class MavenPlugin : CosmicPlugin by plugin(
         )
         context.register(
             point = ProjectExtensionPoints.COMMAND_PROVIDER,
-            extension = MavenProjectCommandProvider,
+            extension = MavenProjectCommandProvider(context),
             priority = 350
         )
         context.register(
@@ -103,12 +100,12 @@ class MavenPlugin : CosmicPlugin by plugin(
         )
         context.register(
             point = ProjectExtensionPoints.RUN_CONFIGURATION_PROVIDER,
-            extension = MavenRunConfigurationProvider,
+            extension = MavenRunConfigurationProvider(context),
             priority = 350
         )
         context.register(
             point = ProjectExtensionPoints.ACTION_PROVIDER,
-            extension = MavenProjectActionProvider(commandService),
+            extension = MavenProjectActionProvider(context, commandService),
             priority = 350
         )
         context.register(
@@ -119,7 +116,7 @@ class MavenPlugin : CosmicPlugin by plugin(
         context.registerSettingsSchema(
             id = "org.cosmicide.plugins.maven.settings",
             label = "Apache Maven",
-            description = "Configure Maven offline mode, test skipping, and parallel threads"
+            description = "Configure Maven offline mode, profiles, threads, and execution flags"
         ) {
             section("Build Options") {
                 add(
@@ -133,8 +130,8 @@ class MavenPlugin : CosmicPlugin by plugin(
                 add(
                     PluginSettingSpec.Toggle(
                         key = "skipTests",
-                        title = "Skip tests on package (-DskipTests)",
-                        summary = "Skip running unit tests during Maven package commands",
+                        title = "Skip tests on package/install (-DskipTests)",
+                        summary = "Skip running unit tests during Maven package and install commands",
                         defaultValue = false
                     )
                 )
@@ -154,6 +151,44 @@ class MavenPlugin : CosmicPlugin by plugin(
                         title = "Debug output (-X)",
                         summary = "Produce execution debug output for troubleshooting",
                         defaultValue = false
+                    )
+                )
+            }
+            section("Profiles & Environment") {
+                add(
+                    PluginSettingSpec.Text(
+                        key = "activeProfiles",
+                        title = "Active profiles (-P)",
+                        summary = "Comma-separated Maven profiles to activate (e.g. prod,local)",
+                        defaultValue = "",
+                        placeholder = "prod"
+                    )
+                )
+                add(
+                    PluginSettingSpec.Text(
+                        key = "customSettingsXml",
+                        title = "Custom settings.xml path (-s)",
+                        summary = "Optional alternate Maven settings.xml file",
+                        defaultValue = "",
+                        placeholder = "~/.m2/settings.xml"
+                    )
+                )
+                add(
+                    PluginSettingSpec.Text(
+                        key = "extraMavenArgs",
+                        title = "Extra Maven arguments",
+                        summary = "Additional CLI flags passed to Maven invocations (e.g. -U --fail-fast)",
+                        defaultValue = "",
+                        placeholder = "-U"
+                    )
+                )
+                add(
+                    PluginSettingSpec.Text(
+                        key = "mavenOpts",
+                        title = "MAVEN_OPTS",
+                        summary = "JVM options passed via MAVEN_OPTS (e.g. -Xmx1024m)",
+                        defaultValue = "",
+                        placeholder = "-Xmx1024m"
                     )
                 )
             }
@@ -199,12 +234,11 @@ class MavenPlugin : CosmicPlugin by plugin(
                                 ),
                                 placeholder = "Select a Maven goal…"
                             ) ?: return@launch
-                            val args = mavenConfiguredArgs(context, picked.id.split(' '))
-                            context.services.get(IdeServices.TERMINAL)?.openTerminal(
+                            openMavenTerminal(
                                 title = picked.label,
                                 workingDirectory = project.root,
-                                command = "mvn",
-                                arguments = args
+                                context = context,
+                                baseArgs = picked.id.split(' ')
                             )
                         }
                     }
@@ -239,15 +273,13 @@ class MavenPlugin : CosmicPlugin by plugin(
                 isEnabled = { ctx -> ctx.project?.let { MavenProjectTypeProvider.supports(it.root) } == true },
                 execute = { ctx ->
                     val activeProject = ctx.project ?: return@IdeCommand
-                    val terminal = context.services.get(IdeServices.TERMINAL)
                     val ui = context.services.get(IdeServices.USER_INTERACTION)
-                    val finalArgs = mavenConfiguredArgs(context, args)
-                    val opened = terminal?.openTerminal(
+                    val opened = openMavenTerminal(
                         title = title,
                         workingDirectory = activeProject.root,
-                        command = "mvn",
-                        arguments = finalArgs
-                    ) == true
+                        context = context,
+                        baseArgs = args
+                    )
                     if (!opened) {
                         ui?.notify(
                             "Terminal service unavailable for $title",
@@ -298,11 +330,6 @@ class MavenPlugin : CosmicPlugin by plugin(
             context.logger.info("Maven project support registered")
         }
     }
-
-    /**
-     * Get the task provider instance for cache management.
-     */
-    fun getTaskProvider(): MavenProjectTaskProvider? = taskProvider
 }
 
 private object MavenProjectTypeProvider : ProjectTypeProvider {
@@ -548,7 +575,9 @@ private class MavenProjectCreationProvider(
     }
 }
 
-private object MavenProjectCommandProvider : ProjectCommandProvider {
+private class MavenProjectCommandProvider(
+    private val context: PluginContext
+) : ProjectCommandProvider {
     override val id = "org.cosmicide.plugins.maven.commands"
     override val displayName = "Maven commands"
     override val description = "Build, run, test, and inspect Maven projects"
@@ -556,12 +585,15 @@ private object MavenProjectCommandProvider : ProjectCommandProvider {
     override fun commands(project: Project): List<ProjectCommand> {
         if (!MavenProjectTypeProvider.supports(project.root)) return emptyList()
 
-        val runTargets = mavenRunTargets(project.root)
+        val prefix = mavenShellPrefix(context)
+        val generalFlags = mavenConfiguredShellFlags(context, includeSkipTests = false)
+        val packageFlags = mavenConfiguredShellFlags(context, includeSkipTests = true)
+        val runTargets = mavenRunTargetsCached(project.root)
         return buildList {
             add(
                 command(
                     name = "sync",
-                    command = "mvn dependency:resolve dependency:go-offline",
+                    command = "${prefix}mvn dependency:resolve dependency:go-offline$generalFlags",
                     label = "Sync project",
                     description = "Sync Maven project and resolve dependencies",
                     kind = ProjectCommandKind.SYNC
@@ -570,7 +602,7 @@ private object MavenProjectCommandProvider : ProjectCommandProvider {
             add(
                 command(
                     name = "resolve",
-                    command = "mvn dependency:go-offline",
+                    command = "${prefix}mvn dependency:go-offline$generalFlags",
                     label = "Resolve dependencies",
                     description = "Resolve project dependencies and plugins",
                     kind = ProjectCommandKind.SYNC
@@ -579,7 +611,7 @@ private object MavenProjectCommandProvider : ProjectCommandProvider {
             add(
                 command(
                     name = "build",
-                    command = "mvn package",
+                    command = "${prefix}mvn package$packageFlags",
                     label = "Build",
                     description = "Compile, test, and package the project",
                     kind = ProjectCommandKind.BUILD
@@ -593,7 +625,7 @@ private object MavenProjectCommandProvider : ProjectCommandProvider {
                         children = runTargets.map { target ->
                             command(
                                 name = "run.${target.commandId}",
-                                command = target.command,
+                                command = target.commandWithConfig(prefix, generalFlags),
                                 label = target.label,
                                 description = "Build and run ${target.mainClass}",
                                 kind = ProjectCommandKind.RUN
@@ -605,9 +637,17 @@ private object MavenProjectCommandProvider : ProjectCommandProvider {
             add(
                 command(
                     name = "test",
-                    command = "mvn test",
+                    command = "${prefix}mvn test$generalFlags",
                     label = "Test",
                     description = "Run the Maven test phase"
+                )
+            )
+            add(
+                command(
+                    name = "clean",
+                    command = "${prefix}mvn clean$generalFlags",
+                    label = "Clean",
+                    description = "Clean Maven build outputs"
                 )
             )
         }
@@ -628,74 +668,68 @@ private object MavenProjectCommandProvider : ProjectCommandProvider {
     )
 }
 
-class MavenProjectTaskProvider : ProjectTaskProvider {
+private data class MavenTaskCacheEntry(
+    val fingerprint: String,
+    val tasks: List<ProjectTask>
+)
+
+class MavenProjectTaskProvider(
+    private val context: PluginContext? = null
+) : ProjectTaskProvider {
     override val id = "org.cosmicide.plugins.maven.tasks"
     override val displayName = "Maven goals"
     override val description =
         "Choose a lifecycle phase or plugin goal discovered from the Maven project"
 
-    // Cache for task lists, keyed by project root path
-    private val taskCache = ConcurrentHashMap<String, List<ProjectTask>>()
-
-    // Track projects that have been synced and need cache refresh
-    private val syncedProjects = ConcurrentHashMap.newKeySet<String>()
+    private val taskCache = ConcurrentHashMap<String, MavenTaskCacheEntry>()
 
     override fun supports(project: Project): Boolean =
         MavenProjectTypeProvider.supports(project.root)
 
     override suspend fun tasks(project: Project): List<ProjectTask> {
-        val cacheKey = project.root.absolutePath
-
-        // Check if this project was recently synced and clear cache if so
-        if (syncedProjects.remove(cacheKey)) {
-            taskCache.remove(cacheKey)
+        val canonicalRoot = project.root.canonicalFile
+        val cacheKey = canonicalRoot.path
+        val optsPrefix = context?.let(::mavenShellPrefix).orEmpty()
+        val extraFlags = context?.let { mavenConfiguredShellFlags(it, includeSkipTests = false) }.orEmpty()
+        val packageFlags = context?.let { mavenConfiguredShellFlags(it, includeSkipTests = true) }.orEmpty()
+        val pomFingerprint = withContext(Dispatchers.IO) {
+            mavenPomFiles(canonicalRoot).joinToString("|") { pom ->
+                "${pom.relativeTo(canonicalRoot).invariantSeparatorsPath}:${pom.length()}:${pom.lastModified()}"
+            }
         }
+        val fingerprint = "$pomFingerprint|$optsPrefix|$extraFlags|$packageFlags"
 
-        // Return cached tasks if available
-        taskCache[cacheKey]?.let { cachedTasks ->
-            return cachedTasks
+        taskCache[cacheKey]?.takeIf { it.fingerprint == fingerprint }?.let { return it.tasks }
+
+        val tasks = withContext(Dispatchers.IO) {
+            mavenTasks(
+                projectRoot = canonicalRoot,
+                optsPrefix = optsPrefix,
+                generalFlags = extraFlags,
+                packageFlags = packageFlags
+            )
         }
-
-        // Otherwise fetch and cache the tasks
-        val tasks = mavenTasks(project.root)
-        taskCache[cacheKey] = tasks
+        taskCache[cacheKey] = MavenTaskCacheEntry(fingerprint, tasks)
         return tasks
     }
 
-    /**
-     * Clear the task cache for a specific project.
-     * This should be called after sync operations or when project files change.
-     */
     fun clearCache(projectRoot: File) {
-        val cacheKey = projectRoot.absolutePath
-        taskCache.remove(cacheKey)
+        val key = runCatching { projectRoot.canonicalFile.path }.getOrDefault(projectRoot.absolutePath)
+        taskCache.remove(key)
+        mavenRunTargetCache.remove(key)
+        mavenRootArtifactCache.remove(key)
     }
 
-    /**
-     * Clear all cached task entries and pending sync markers.
-     */
     fun clearAll() {
         taskCache.clear()
-        syncedProjects.clear()
-    }
-
-    /**
-     * Mark a project as synced, which will trigger cache invalidation
-     * on the next tasks() call.
-     */
-    fun onProjectSynced(projectRoot: File) {
-        syncedProjects.add(projectRoot.absolutePath)
-    }
-
-    /**
-     * Clear the cache immediately after sync for immediate refresh.
-     */
-    fun onSyncCompleted(projectRoot: File) {
-        clearCache(projectRoot)
+        mavenRunTargetCache.clear()
+        mavenRootArtifactCache.clear()
     }
 }
 
-private object MavenRunConfigurationProvider : RunConfigurationProvider {
+private class MavenRunConfigurationProvider(
+    private val context: PluginContext
+) : RunConfigurationProvider {
     override val id = "org.cosmicide.plugins.maven.runConfigurations"
     override val displayName = "Maven Run Configurations"
     override val description = "Runnable Java entry points detected across Maven modules"
@@ -705,12 +739,15 @@ private object MavenRunConfigurationProvider : RunConfigurationProvider {
 
     override suspend fun configurations(project: Project): List<RunConfiguration> {
         if (!supports(project)) return emptyList()
-        return mavenRunTargets(project.root).map { target ->
+        val flags = mavenConfiguredShellFlags(context, includeSkipTests = false)
+        val env = mavenConfiguredEnvironment(context)
+        return mavenRunTargetsCached(project.root).map { target ->
             RunConfiguration(
                 id = "$id.${target.commandId}",
                 name = "Maven: ${target.label}",
-                command = target.command,
+                command = target.commandWithConfig(prefix = "", extraFlags = flags),
                 workingDirectory = project.root,
+                environment = env,
                 description = "Build and run ${target.mainClass}",
                 supportsDebug = true
             )
@@ -718,9 +755,13 @@ private object MavenRunConfigurationProvider : RunConfigurationProvider {
     }
 }
 
-internal fun mavenTasks(projectRoot: File): List<ProjectTask> {
-    val detectedPlugins = mavenPluginArtifactIds(projectRoot)
-    val configuredGoals = mavenConfiguredGoals(projectRoot)
+internal fun mavenTasks(
+    projectRoot: File,
+    optsPrefix: String = "",
+    generalFlags: String = "",
+    packageFlags: String = ""
+): List<ProjectTask> {
+    val (detectedPlugins, configuredGoals) = collectPomPluginMetadata(projectRoot)
     val packaging = mavenRootPackaging(projectRoot)
 
     return buildList {
@@ -734,7 +775,10 @@ internal fun mavenTasks(projectRoot: File): List<ProjectTask> {
                 "package" to "Package",
                 "verify" to "Verify",
                 "install" to "Install locally"
-            )
+            ),
+            optsPrefix = optsPrefix,
+            generalFlags = generalFlags,
+            packageFlags = packageFlags
         )
         addGoalTasks(
             group = "Dependencies",
@@ -744,7 +788,10 @@ internal fun mavenTasks(projectRoot: File): List<ProjectTask> {
                 "dependency:analyze" to "Analyze",
                 "dependency:resolve-sources" to "Download sources",
                 "dependency:copy-dependencies" to "Copy dependencies"
-            )
+            ),
+            optsPrefix = optsPrefix,
+            generalFlags = generalFlags,
+            packageFlags = packageFlags
         )
         addGoalTasks(
             group = "Project information",
@@ -753,22 +800,34 @@ internal fun mavenTasks(projectRoot: File): List<ProjectTask> {
                 "help:active-profiles" to "Active profiles",
                 "help:effective-settings" to "Effective settings",
                 "help:all-profiles" to "All profiles"
-            )
+            ),
+            optsPrefix = optsPrefix,
+            generalFlags = generalFlags,
+            packageFlags = packageFlags
         )
         addGoalTasks(
             group = "Documentation",
             goals = listOf(
                 "javadoc:javadoc" to "Generate Javadoc",
                 "site:site" to "Generate project site"
-            )
+            ),
+            optsPrefix = optsPrefix,
+            generalFlags = generalFlags,
+            packageFlags = packageFlags
         )
         addGoalTasks(
             group = "Plugin goals",
-            goals = detectedPluginGoals(packaging, detectedPlugins)
+            goals = detectedPluginGoals(packaging, detectedPlugins),
+            optsPrefix = optsPrefix,
+            generalFlags = generalFlags,
+            packageFlags = packageFlags
         )
         addGoalTasks(
             group = "Configured executions",
-            goals = configuredGoals.map { goal -> goal to goal }
+            goals = configuredGoals.map { goal -> goal to goal },
+            optsPrefix = optsPrefix,
+            generalFlags = generalFlags,
+            packageFlags = packageFlags
         )
         add(
             ProjectTask(
@@ -784,14 +843,18 @@ internal fun mavenTasks(projectRoot: File): List<ProjectTask> {
 
 private fun MutableList<ProjectTask>.addGoalTasks(
     group: String,
-    goals: List<Pair<String, String>>
+    goals: List<Pair<String, String>>,
+    optsPrefix: String = "",
+    generalFlags: String = "",
+    packageFlags: String = ""
 ) {
     goals.forEach { (goal, label) ->
+        val flags = if (goal == "package" || goal == "install" || goal == "verify") packageFlags else generalFlags
         add(
             ProjectTask(
                 id = "org.cosmicide.plugins.maven.tasks.${group.commandId()}.${goal.commandId()}",
                 label = label,
-                command = "mvn $goal",
+                command = "${optsPrefix}mvn $goal$flags",
                 description = "Run mvn $goal",
                 group = group
             )
@@ -852,17 +915,38 @@ internal data class MavenRunTarget(
         get() = "$modulePath:$mainClass".commandId()
 
     val command: String
-        get() {
-            val execGoal = "org.codehaus.mojo:exec-maven-plugin:$EXEC_PLUGIN_VERSION:java"
-            val mainOption = "-Dexec.mainClass=${mainClass.shellQuote()}"
-            return if (modulePath == ".") {
-                "mvn compile $execGoal $mainOption"
-            } else {
-                val module = modulePath.shellQuote()
-                "mvn -pl $module -am install -DskipTests && " +
-                        "mvn -pl $module $execGoal $mainOption"
-            }
+        get() = commandWithConfig(prefix = "", extraFlags = "")
+
+    fun commandWithConfig(prefix: String, extraFlags: String): String {
+        val execGoal = "org.codehaus.mojo:exec-maven-plugin:$EXEC_PLUGIN_VERSION:java"
+        val mainOption = "-Dexec.mainClass=${mainClass.shellQuote()}"
+        return if (modulePath == ".") {
+            "${prefix}mvn compile$extraFlags $execGoal $mainOption"
+        } else {
+            val module = modulePath.shellQuote()
+            "${prefix}mvn -pl $module -am install -DskipTests$extraFlags && " +
+                    "${prefix}mvn -pl $module$extraFlags $execGoal $mainOption"
         }
+    }
+}
+
+private data class MavenRunTargetCacheEntry(
+    val stampMs: Long,
+    val targets: List<MavenRunTarget>
+)
+
+private val mavenRunTargetCache = ConcurrentHashMap<String, MavenRunTargetCacheEntry>()
+
+internal fun mavenRunTargetsCached(projectRoot: File): List<MavenRunTarget> {
+    val rootPath = runCatching { projectRoot.canonicalFile.path }.getOrDefault(projectRoot.absolutePath)
+    val now = System.currentTimeMillis()
+    val existing = mavenRunTargetCache[rootPath]
+    if (existing != null && now - existing.stampMs < 5_000L) {
+        return existing.targets
+    }
+    return mavenRunTargets(projectRoot).also { targets ->
+        mavenRunTargetCache[rootPath] = MavenRunTargetCacheEntry(now, targets)
+    }
 }
 
 internal fun mavenRunTargets(projectRoot: File): List<MavenRunTarget> {
@@ -879,10 +963,13 @@ internal fun mavenRunTargets(projectRoot: File): List<MavenRunTarget> {
                 sourceRoot.walkTopDown()
                     .filter { source -> source.isFile && source.extension == "java" }
                     .mapNotNull { source ->
-                        val text = runCatching { source.readText() }.getOrDefault("")
-                        if (!JAVA_MAIN_METHOD_REGEX.containsMatchIn(text)) return@mapNotNull null
+                        val rawText = runCatching { source.readText() }.getOrDefault("")
+                        val stripped = rawText
+                            .replace(JAVA_BLOCK_COMMENT_REGEX, " ")
+                            .replace(JAVA_LINE_COMMENT_REGEX, " ")
+                        if (!JAVA_MAIN_METHOD_REGEX.containsMatchIn(stripped)) return@mapNotNull null
                         val packageName = JAVA_PACKAGE_DECLARATION_REGEX
-                            .find(text)
+                            .find(rawText)
                             ?.groupValues
                             ?.get(1)
                         val className = source.nameWithoutExtension
@@ -897,40 +984,33 @@ internal fun mavenRunTargets(projectRoot: File): List<MavenRunTarget> {
         .toList()
 }
 
-internal fun mavenPluginArtifactIds(projectRoot: File): Set<String> {
-    return mavenPomFiles(projectRoot)
-        .flatMap { pom ->
-            val text = runCatching { pom.readText() }.getOrDefault("")
-            MAVEN_PLUGIN_BLOCK_REGEX.findAll(text).mapNotNull { plugin ->
-                MAVEN_ARTIFACT_ID_REGEX.find(plugin.groupValues[1])
-                    ?.groupValues
-                    ?.get(1)
-                    ?.lowercase()
+private fun collectPomPluginMetadata(projectRoot: File): Pair<Set<String>, List<String>> {
+    val pluginArtifacts = linkedSetOf<String>()
+    val configuredGoals = linkedSetOf<String>()
+    mavenPomFiles(projectRoot).forEach { pom ->
+        val text = runCatching { pom.readText() }.getOrDefault("")
+        MAVEN_PLUGIN_BLOCK_REGEX.findAll(text).forEach { plugin ->
+            val pluginBody = plugin.groupValues[1]
+            val artifactId = MAVEN_ARTIFACT_ID_REGEX
+                .find(pluginBody)
+                ?.groupValues
+                ?.get(1)
+                ?: return@forEach
+            pluginArtifacts += artifactId.lowercase()
+            val prefix = mavenPluginPrefix(artifactId)
+            MAVEN_GOAL_REGEX.findAll(pluginBody).forEach { goal ->
+                configuredGoals += "$prefix:${goal.groupValues[1]}"
             }
         }
-        .toSet()
+    }
+    return pluginArtifacts to configuredGoals.toList()
 }
 
-internal fun mavenConfiguredGoals(projectRoot: File): List<String> {
-    return mavenPomFiles(projectRoot)
-        .flatMap { pom ->
-            val text = runCatching { pom.readText() }.getOrDefault("")
-            MAVEN_PLUGIN_BLOCK_REGEX.findAll(text).flatMap { plugin ->
-                val pluginBody = plugin.groupValues[1]
-                val artifactId = MAVEN_ARTIFACT_ID_REGEX
-                    .find(pluginBody)
-                    ?.groupValues
-                    ?.get(1)
-                    ?: return@flatMap emptySequence()
-                val prefix = mavenPluginPrefix(artifactId)
-                MAVEN_GOAL_REGEX.findAll(pluginBody).map { goal ->
-                    "$prefix:${goal.groupValues[1]}"
-                }
-            }
-        }
-        .distinct()
-        .toList()
-}
+internal fun mavenPluginArtifactIds(projectRoot: File): Set<String> =
+    collectPomPluginMetadata(projectRoot).first
+
+internal fun mavenConfiguredGoals(projectRoot: File): List<String> =
+    collectPomPluginMetadata(projectRoot).second
 
 internal fun mavenRootPackaging(projectRoot: File): String {
     val text = runCatching { projectRoot.resolve("pom.xml").readText() }.getOrDefault("")
@@ -1120,9 +1200,13 @@ private val MAVEN_INSTALL_COMMAND = $$"""
     if [ ! -f "$HOME/.sdkman/bin/sdkman-init.sh" ]; then
         curl -s "https://get.sdkman.io" | bash
     fi
+    if [ -f "$HOME/.sdkman/etc/config" ]; then
+        sed -i -e 's/sdkman_auto_answer=false/sdkman_auto_answer=true/g' "$HOME/.sdkman/etc/config" 2>/dev/null || true
+    fi
+    export SDKMAN_DIR="$HOME/.sdkman"
     . "$HOME/.sdkman/bin/sdkman-init.sh"
-    sdk install java
-    sdk install maven
+    sdk install java < /dev/null || true
+    sdk install maven < /dev/null || true
 """.trimIndent()
 private const val MAVEN_ARCHETYPE_GENERATE_GOAL =
     "org.apache.maven.plugins:maven-archetype-plugin:3.4.1:generate"
@@ -1168,8 +1252,11 @@ private val ARTIFACT_ID_REGEX = Regex("[A-Za-z0-9][A-Za-z0-9._-]*")
 private val JAVA_PACKAGE_REGEX =
     Regex("[A-Za-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)*")
 private val VERSION_REGEX = Regex("[A-Za-z0-9][A-Za-z0-9._+-]*")
-private val JAVA_MAIN_METHOD_REGEX =
-    Regex("""\bpublic\s+static\s+void\s+main\s*\(\s*String(?:\s*\[\s*]|\s+\w+\s*\[\s*])""")
+private val JAVA_MAIN_METHOD_REGEX = Regex(
+    """\bpublic\s+static\s+void\s+main\s*\(\s*(?:final\s+)?String\s*(?:\[\s*]\s*\w+|\w+\s*\[\s*]|\.\.\.\s*\w+)\s*\)"""
+)
+private val JAVA_BLOCK_COMMENT_REGEX = Regex("""/\*.*?\*/""", RegexOption.DOT_MATCHES_ALL)
+private val JAVA_LINE_COMMENT_REGEX = Regex("""(?m)//.*$""")
 private val JAVA_PACKAGE_DECLARATION_REGEX =
     Regex("""(?m)^\s*package\s+([A-Za-z_][A-Za-z0-9_.]*)\s*;""")
 private val MAVEN_PACKAGING_REGEX =
@@ -1187,33 +1274,158 @@ private const val CUSTOM_MAVEN_GOALS_COMMAND =
             "if [ -z \"\$goals\" ]; then echo 'No goals entered.'; " +
             "else set -f; mvn \$goals; fi"
 
-private fun mavenConfiguredArgs(context: PluginContext, baseArgs: List<String>): List<String> =
-    buildList {
-        addAll(baseArgs)
-        if (context.settings.getBoolean("offlineMode", false) && "-o" !in baseArgs) add("-o")
-        if (context.settings.getBoolean(
-                "skipTests",
-                false
-            ) && "package" in baseArgs
-        ) add("-DskipTests")
+private fun mavenConfiguredArgs(
+    context: PluginContext,
+    baseArgs: List<String> = emptyList()
+): List<String> = buildList {
+    addAll(baseArgs)
+    if (context.settings.getBoolean("offlineMode", false) && "-o" !in baseArgs) add("-o")
+    if (context.settings.getBoolean("skipTests", false) &&
+        baseArgs.any { it == "package" || it == "install" || it == "verify" } &&
+        "-DskipTests" !in baseArgs
+    ) {
+        add("-DskipTests")
+    }
+    val threads = context.settings.getInt("threads", 1)
+    if (threads > 1 && "-T" !in baseArgs) {
+        add("-T")
+        add(threads.toString())
+    }
+    if (context.settings.getBoolean("debugOutput", false) && "-X" !in baseArgs) add("-X")
+    val profiles = context.settings.getString("activeProfiles", "").trim()
+    if (profiles.isNotEmpty() && "-P" !in baseArgs) {
+        add("-P")
+        add(profiles)
+    }
+    val settingsXml = context.settings.getString("customSettingsXml", "").trim()
+    if (settingsXml.isNotEmpty() && "-s" !in baseArgs) {
+        add("-s")
+        add(settingsXml)
+    }
+    addAll(splitShellArguments(context.settings.getString("extraMavenArgs", "")))
+}
+
+private fun mavenConfiguredShellFlags(
+    context: PluginContext,
+    includeSkipTests: Boolean
+): String {
+    val args = buildList {
+        if (context.settings.getBoolean("offlineMode", false)) add("-o")
+        if (includeSkipTests && context.settings.getBoolean("skipTests", false)) add("-DskipTests")
         val threads = context.settings.getInt("threads", 1)
         if (threads > 1) {
             add("-T")
             add(threads.toString())
         }
-        if (context.settings.getBoolean("debugOutput", false) && "-X" !in baseArgs) add("-X")
+        if (context.settings.getBoolean("debugOutput", false)) add("-X")
+        val profiles = context.settings.getString("activeProfiles", "").trim()
+        if (profiles.isNotEmpty()) {
+            add("-P")
+            add(profiles)
+        }
+        val settingsXml = context.settings.getString("customSettingsXml", "").trim()
+        if (settingsXml.isNotEmpty()) {
+            add("-s")
+            add(settingsXml)
+        }
+        addAll(splitShellArguments(context.settings.getString("extraMavenArgs", "")))
     }
+    return if (args.isEmpty()) "" else args.joinToString(" ", prefix = " ") { it.shellQuote() }
+}
+
+private fun mavenConfiguredEnvironment(context: PluginContext): Map<String, String> {
+    val opts = context.settings.getString("mavenOpts", "").trim()
+    return if (opts.isNotEmpty()) mapOf("MAVEN_OPTS" to opts) else emptyMap()
+}
+
+private fun mavenShellPrefix(context: PluginContext): String {
+    val opts = context.settings.getString("mavenOpts", "").trim()
+    return if (opts.isNotEmpty()) "MAVEN_OPTS=${opts.shellQuote()} " else ""
+}
+
+private fun openMavenTerminal(
+    title: String,
+    workingDirectory: File,
+    context: PluginContext,
+    baseArgs: List<String>
+): Boolean {
+    val terminal = context.services.get(IdeServices.TERMINAL) ?: return false
+    val finalArgs = mavenConfiguredArgs(context, baseArgs)
+    val opts = context.settings.getString("mavenOpts", "").trim()
+    return if (opts.isNotEmpty()) {
+        val cmdLine = "MAVEN_OPTS=${opts.shellQuote()} mvn ${finalArgs.joinToString(" ") { it.shellQuote() }}"
+        terminal.openTerminal(
+            title = title,
+            workingDirectory = workingDirectory,
+            command = "sh",
+            arguments = listOf("-c", cmdLine)
+        )
+    } else {
+        terminal.openTerminal(
+            title = title,
+            workingDirectory = workingDirectory,
+            command = "mvn",
+            arguments = finalArgs
+        )
+    }
+}
+
+private fun splitShellArguments(raw: String): List<String> {
+    if (raw.isBlank()) return emptyList()
+    val out = mutableListOf<String>()
+    val current = StringBuilder()
+    var inSingle = false
+    var inDouble = false
+    var escaped = false
+    for (ch in raw) {
+        when {
+            escaped -> {
+                current.append(ch)
+                escaped = false
+            }
+            ch == '\\' && !inSingle -> escaped = true
+            ch == '\'' && !inDouble -> inSingle = !inSingle
+            ch == '"' && !inSingle -> inDouble = !inDouble
+            ch.isWhitespace() && !inSingle && !inDouble -> {
+                if (current.isNotEmpty()) {
+                    out += current.toString()
+                    current.setLength(0)
+                }
+            }
+            else -> current.append(ch)
+        }
+    }
+    if (current.isNotEmpty()) out += current.toString()
+    return out
+}
+
+private data class MavenRootArtifactCacheEntry(
+    val lastModified: Long,
+    val length: Long,
+    val artifactId: String?
+)
+
+private val mavenRootArtifactCache = ConcurrentHashMap<String, MavenRootArtifactCacheEntry>()
 
 private fun mavenRootArtifactId(projectRoot: File): String? {
     val pom = projectRoot.resolve("pom.xml")
     if (!pom.isFile) return null
+    val key = runCatching { projectRoot.canonicalFile.path }.getOrDefault(projectRoot.absolutePath)
+    val mtime = pom.lastModified()
+    val size = pom.length()
+    mavenRootArtifactCache[key]
+        ?.takeIf { it.lastModified == mtime && it.length == size }
+        ?.let { return it.artifactId }
     val text = runCatching { pom.readText() }.getOrDefault("")
     val withoutParent =
         text.replace(Regex("""<parent\b[^>]*>.*?</parent>""", RegexOption.DOT_MATCHES_ALL), "")
-    return MAVEN_ARTIFACT_ID_REGEX.find(withoutParent)?.groupValues?.getOrNull(1)
+    val parsed = MAVEN_ARTIFACT_ID_REGEX.find(withoutParent)?.groupValues?.getOrNull(1)
+    mavenRootArtifactCache[key] = MavenRootArtifactCacheEntry(mtime, size, parsed)
+    return parsed
 }
 
 private class MavenProjectActionProvider(
+    private val context: PluginContext,
     private val commands: CommandExecutionService
 ) : ProjectActionProvider {
     override val id = "org.cosmicide.plugins.maven.actions"
@@ -1237,18 +1449,21 @@ private class MavenProjectActionProvider(
         request: ProjectActionRequest,
         reporter: OperationReporter
     ): ProjectActionResult {
-        val args = when (request.actionId) {
+        val baseArgs = when (request.actionId) {
             "clean" -> listOf("clean")
             "resolve" -> listOf("dependency:resolve", "dependency:go-offline")
             "verify" -> listOf("verify")
             else -> error("Unsupported Maven action: ${request.actionId}")
         }
+        val args = mavenConfiguredArgs(context) + baseArgs
+        val env = mavenConfiguredEnvironment(context)
         reporter.report(OperationUpdate("Running mvn ${args.joinToString(" ")}…\n"))
         val result = commands.execute(
             CommandRequest(
                 command = "mvn",
                 arguments = args,
-                workingDirectory = request.project.root
+                workingDirectory = request.project.root,
+                environment = env
             )
         ) { chunk ->
             reporter.report(OperationUpdate(chunk, kind = OperationMessageKind.OUTPUT))

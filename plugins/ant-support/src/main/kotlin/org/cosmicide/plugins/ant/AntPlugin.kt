@@ -1,6 +1,8 @@
 package org.cosmicide.plugins.ant
 
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.withContext
 import org.cosmicide.command.IdeCommand
 import org.cosmicide.command.registerCommands
 import org.cosmicide.core.editor.completion.CompletionItem
@@ -12,11 +14,16 @@ import org.cosmicide.editor.EditorExtensionPoints
 import org.cosmicide.plugin.api.CosmicPlugin
 import org.cosmicide.plugin.api.PluginContext
 import org.cosmicide.plugin.api.PluginSetupAction
+import org.cosmicide.plugin.api.events
 import org.cosmicide.plugin.api.isPluginActive
 import org.cosmicide.plugin.api.launch
+import org.cosmicide.plugin.api.observe
 import org.cosmicide.plugin.api.plugin
 import org.cosmicide.plugin.api.register
 import org.cosmicide.plugin.api.settings
+import org.cosmicide.workspace.WorkspaceEvent
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 import org.cosmicide.project.CommandExecutionService
 import org.cosmicide.project.CommandRequest
 import org.cosmicide.project.IdeServices
@@ -48,7 +55,6 @@ import org.cosmicide.ui.StatusBarAlignment
 import org.cosmicide.ui.StatusBarItem
 import org.cosmicide.ui.registerSettingsSchema
 import org.cosmicide.ui.registerStatusBarItem
-import java.io.File
 
 class AntPlugin : CosmicPlugin by plugin(
     id = "org.cosmicide.plugins.ant",
@@ -63,6 +69,10 @@ class AntPlugin : CosmicPlugin by plugin(
 ) {
     override fun activate(context: PluginContext) {
         val commands = context.services.require(IdeServices.COMMAND_EXECUTION)
+        val taskProvider = AntProjectTaskProvider(context, commands)
+        context.registerDisposable {
+            taskProvider.clearCache()
+        }
         context.register(
             point = ProjectExtensionPoints.TYPE_PROVIDER,
             extension = AntProjectTypeProvider,
@@ -75,22 +85,22 @@ class AntPlugin : CosmicPlugin by plugin(
         )
         context.register(
             point = ProjectExtensionPoints.COMMAND_PROVIDER,
-            extension = AntProjectCommandProvider,
+            extension = AntProjectCommandProvider(context),
             priority = 350
         )
         context.register(
             point = ProjectExtensionPoints.TASK_PROVIDER,
-            extension = AntProjectTaskProvider(commands),
+            extension = taskProvider,
             priority = 350
         )
         context.register(
             point = ProjectExtensionPoints.RUN_CONFIGURATION_PROVIDER,
-            extension = AntRunConfigurationProvider,
+            extension = AntRunConfigurationProvider(context),
             priority = 350
         )
         context.register(
             point = ProjectExtensionPoints.ACTION_PROVIDER,
-            extension = AntProjectActionProvider(commands),
+            extension = AntProjectActionProvider(context, commands),
             priority = 350
         )
         context.register(
@@ -101,14 +111,31 @@ class AntPlugin : CosmicPlugin by plugin(
         context.registerSettingsSchema(
             id = "org.cosmicide.plugins.ant.settings",
             label = "Apache Ant",
-            description = "Configure Ant execution flags and output verbosity"
+            description = "Configure Ant build file, execution flags, and JVM environment"
         ) {
             section("Build Options") {
+                add(
+                    PluginSettingSpec.Text(
+                        key = "buildFile",
+                        title = "Build file (-f)",
+                        summary = "Path to the Ant XML build file relative to the project root",
+                        defaultValue = "build.xml",
+                        placeholder = "build.xml"
+                    )
+                )
                 add(
                     PluginSettingSpec.Toggle(
                         key = "verboseOutput",
                         title = "Verbose output (-v)",
                         summary = "Print detailed Ant execution logs",
+                        defaultValue = false
+                    )
+                )
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "quietMode",
+                        title = "Quiet mode (-q)",
+                        summary = "Suppress informational Ant build messages",
                         defaultValue = false
                     )
                 )
@@ -128,6 +155,15 @@ class AntPlugin : CosmicPlugin by plugin(
                         placeholder = "-Doptimize=true"
                     )
                 )
+                add(
+                    PluginSettingSpec.Text(
+                        key = "antOpts",
+                        title = "ANT_OPTS",
+                        summary = "JVM options passed via ANT_OPTS (e.g. -Xmx512m)",
+                        defaultValue = "",
+                        placeholder = "-Xmx512m"
+                    )
+                )
             }
         }
         context.registerStatusBarItem(
@@ -138,7 +174,7 @@ class AntPlugin : CosmicPlugin by plugin(
             if (!AntProjectTypeProvider.supports(project.root)) return@registerStatusBarItem flowOf(
                 null
             )
-            val projectName = antProjectName(project.root) ?: project.name
+            val projectName = antProjectName(project.root, antBuildFileName(context)) ?: project.name
             flowOf(
                 StatusBarItem(
                     id = "ant.status",
@@ -161,17 +197,25 @@ class AntPlugin : CosmicPlugin by plugin(
                                 ),
                                 placeholder = "Select an Ant target…"
                             ) ?: return@launch
-                            val flags = antConfiguredFlags(context)
+                            val shellCmd = antShellCommand(context, listOf(picked.id))
                             context.services.get(IdeServices.TERMINAL)?.openTerminal(
                                 title = picked.label,
                                 workingDirectory = project.root,
                                 command = "sh",
-                                arguments = listOf("-c", "ant ${picked.id}$flags")
+                                arguments = listOf("-c", shellCmd)
                             )
                         }
                     }
                 )
             )
+        }
+        context.launch {
+            context.events.observe<WorkspaceEvent.DocumentSaved>().collect { event ->
+                val buildFileName = File(antBuildFileName(context)).name
+                if (event.file.name == "build.xml" || event.file.name == buildFileName) {
+                    taskProvider.clearCache(event.project.root)
+                }
+            }
         }
         context.registerCommands(
             id = "org.cosmicide.plugins.ant.ideCommands",
@@ -185,7 +229,7 @@ class AntPlugin : CosmicPlugin by plugin(
                 id: String,
                 title: String,
                 description: String,
-                shellCommand: String
+                commandSupplier: (File) -> String
             ) = IdeCommand(
                 id = id,
                 title = title,
@@ -200,7 +244,7 @@ class AntPlugin : CosmicPlugin by plugin(
                         title = title,
                         workingDirectory = activeProject.root,
                         command = "sh",
-                        arguments = listOf("-c", shellCommand)
+                        arguments = listOf("-c", commandSupplier(activeProject.root))
                     ) == true
                     if (!opened) {
                         ui?.notify(
@@ -216,25 +260,25 @@ class AntPlugin : CosmicPlugin by plugin(
                     id = "org.cosmicide.plugins.ant.cmd.build",
                     title = "Ant: Build",
                     description = "Compile and package the Ant project (ant jar)",
-                    shellCommand = "ant jar"
+                    commandSupplier = { antShellCommand(context, listOf("jar")) }
                 ),
                 antCommand(
                     id = "org.cosmicide.plugins.ant.cmd.run",
                     title = "Ant: Run",
                     description = "Compile and run the Ant project",
-                    shellCommand = antRunCommand(project.root)
+                    commandSupplier = { root -> antRunCommand(root, context) }
                 ),
                 antCommand(
                     id = "org.cosmicide.plugins.ant.cmd.test",
                     title = "Ant: Test",
                     description = "Run the Ant test target",
-                    shellCommand = "ant test"
+                    commandSupplier = { antShellCommand(context, listOf("test")) }
                 ),
                 antCommand(
                     id = "org.cosmicide.plugins.ant.cmd.clean",
                     title = "Ant: Clean",
                     description = "Remove Ant build outputs",
-                    shellCommand = "ant clean"
+                    commandSupplier = { antShellCommand(context, listOf("clean")) }
                 )
             )
         }
@@ -301,14 +345,16 @@ private object AntProjectTypeProvider : ProjectTypeProvider {
         projectRoot.resolve("build.xml").isFile
 }
 
-private object AntProjectCommandProvider : ProjectCommandProvider {
+private class AntProjectCommandProvider(
+    private val context: PluginContext
+) : ProjectCommandProvider {
     override val id = "org.cosmicide.plugins.ant.commands"
     override val displayName = "Ant commands"
     override val description = "Build, test, and clean Ant projects"
 
     override fun commands(project: Project): List<ProjectCommand> {
         if (!AntProjectTypeProvider.supports(project.root)) return emptyList()
-        val runCmd = antRunCommand(project.root)
+        val runCmd = antRunCommand(project.root, context)
         return listOf(
             command(
                 "run",
@@ -319,13 +365,13 @@ private object AntProjectCommandProvider : ProjectCommandProvider {
             ),
             command(
                 "build",
-                "ant jar",
+                antShellCommand(context, listOf("jar")),
                 "Build",
                 "Compile and package the Ant project",
                 ProjectCommandKind.BUILD
             ),
-            command("test", "ant test", "Test", "Run the Ant test target"),
-            command("clean", "ant clean", "Clean", "Remove Ant build outputs")
+            command("test", antShellCommand(context, listOf("test")), "Test", "Run the Ant test target"),
+            command("clean", antShellCommand(context, listOf("clean")), "Clean", "Remove Ant build outputs")
         )
     }
 
@@ -344,7 +390,9 @@ private object AntProjectCommandProvider : ProjectCommandProvider {
     )
 }
 
-private object AntRunConfigurationProvider : RunConfigurationProvider {
+private class AntRunConfigurationProvider(
+    private val context: PluginContext
+) : RunConfigurationProvider {
     override val id = "org.cosmicide.plugins.ant.runConfigurations"
     override val displayName = "Ant Run Configurations"
     override val description = "Runnable target for Apache Ant projects"
@@ -358,63 +406,113 @@ private object AntRunConfigurationProvider : RunConfigurationProvider {
             RunConfiguration(
                 id = "$id.run",
                 name = "Ant: Run",
-                command = antRunCommand(project.root),
+                command = antRunCommand(project.root, context),
                 workingDirectory = project.root,
+                environment = antConfiguredEnvironment(context),
                 description = "Compile and run the Ant project"
             )
         )
     }
 }
 
-private fun antRunCommand(projectRoot: File): String {
-    val buildXml = runCatching { projectRoot.resolve("build.xml").readText() }.getOrDefault("")
+private fun antRunCommand(projectRoot: File, context: PluginContext? = null): String {
+    val buildFileName = context?.let(::antBuildFileName) ?: "build.xml"
+    val buildXml = runCatching { projectRoot.resolve(buildFileName).readText() }.getOrDefault("")
     val hasRunTarget = Regex("""<target\s+[^>]*name\s*=\s*["']run["']""").containsMatchIn(buildXml)
     return if (hasRunTarget) {
-        "ant run"
+        antShellCommand(context, listOf("run"))
     } else {
-        "ant compile && java -cp build/classes Main"
+        "${antShellCommand(context, listOf("compile"))} && java -cp build/classes Main"
     }
 }
 
+private data class AntTaskCacheEntry(
+    val fingerprint: String,
+    val tasks: List<ProjectTask>
+)
+
 private class AntProjectTaskProvider(
+    private val context: PluginContext,
     private val commands: CommandExecutionService
 ) : ProjectTaskProvider {
     override val id = "org.cosmicide.plugins.ant.tasks"
     override val displayName = "Ant targets"
     override val description = "Targets discovered from the Ant build file"
 
+    private val cache = ConcurrentHashMap<String, AntTaskCacheEntry>()
+
     override fun supports(project: Project): Boolean =
         AntProjectTypeProvider.supports(project.root)
 
     override suspend fun tasks(project: Project): List<ProjectTask> {
         val root = project.root.canonicalFile
+        val buildFileName = antBuildFileName(context)
+        val buildFile = root.resolve(buildFileName)
+        val extraFlags = antConfiguredArgs(context)
+        val opts = antConfiguredEnvironment(context)["ANT_OPTS"].orEmpty()
+        val fingerprint = withContext(Dispatchers.IO) {
+            "${buildFile.length()}:${buildFile.lastModified()}:$buildFileName:${extraFlags.joinToString(" ")}:$opts"
+        }
+        cache[root.path]?.takeIf { it.fingerprint == fingerprint }?.let { return it.tasks }
+
+        val execArgs = buildList {
+            if (buildFileName != "build.xml") {
+                add("-f")
+                add(buildFileName)
+            }
+            add("-p")
+        }
         val result = commands.execute(
             CommandRequest(
                 command = "ant",
-                arguments = listOf("-p"),
-                workingDirectory = root
+                arguments = execArgs,
+                workingDirectory = root,
+                environment = antConfiguredEnvironment(context)
             )
         ) { }
-        val targets = if (result.successful) parseAntTargets(result.output) else emptyList()
-        return targets.map { target ->
+        val targets = if (result.successful) {
+            parseAntTargets(result.output).ifEmpty { DEFAULT_ANT_TARGETS }
+        } else {
+            DEFAULT_ANT_TARGETS
+        }
+        val tasks = targets.map { target ->
             ProjectTask(
                 id = "$id.${target.commandId()}",
                 label = target,
-                command = "ant $target",
+                command = antShellCommand(context, listOf(target)),
                 description = "Run Ant target $target",
                 group = "Targets"
             )
         }
+        cache[root.path] = AntTaskCacheEntry(fingerprint, tasks)
+        return tasks
+    }
+
+    fun clearCache(projectRoot: File? = null) {
+        if (projectRoot == null) {
+            cache.clear()
+        } else {
+            val key = runCatching { projectRoot.canonicalFile.path }.getOrDefault(projectRoot.absolutePath)
+            cache.remove(key)
+        }
     }
 }
 
-private fun parseAntTargets(output: String): List<String> =
+internal fun parseAntTargets(output: String): List<String> =
     output.lineSequence()
         .dropWhile { !it.trim().equals("Main targets:", ignoreCase = true) }
         .drop(1)
-        .map { TARGET_LINE_REGEX.matchEntire(it.trim())?.groupValues?.get(1) }
-        .filterNotNull()
-        .filterNot { it == "Default target:" }
+        .mapNotNull { rawLine ->
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty() ||
+                trimmed.endsWith(':') ||
+                trimmed.startsWith("Default target:", ignoreCase = true) ||
+                trimmed.all { it == '-' || it == '=' }
+            ) {
+                return@mapNotNull null
+            }
+            TARGET_LINE_REGEX.matchEntire(trimmed)?.groupValues?.get(1)
+        }
         .distinct()
         .toList()
 
@@ -426,12 +524,17 @@ private val ANT_INSTALL_COMMAND = $$"""
     if [ ! -f "$HOME/.sdkman/bin/sdkman-init.sh" ]; then
         curl -s "https://get.sdkman.io" | bash
     fi
+    if [ -f "$HOME/.sdkman/etc/config" ]; then
+        sed -i -e 's/sdkman_auto_answer=false/sdkman_auto_answer=true/g' "$HOME/.sdkman/etc/config" 2>/dev/null || true
+    fi
+    export SDKMAN_DIR="$HOME/.sdkman"
     . "$HOME/.sdkman/bin/sdkman-init.sh"
-    sdk install java
-    sdk install ant
+    sdk install java < /dev/null || true
+    sdk install ant < /dev/null || true
 """.trimIndent()
 
-private val TARGET_LINE_REGEX = Regex("""^([A-Za-z0-9_.-]+)\s*(?:.*)$""")
+private val DEFAULT_ANT_TARGETS = listOf("compile", "jar", "test", "clean")
+private val TARGET_LINE_REGEX = Regex("""^([A-Za-z0-9_.-]+)(?:\s+.*)?$""")
 private val PROJECT_NAME_REGEX = Regex("[A-Za-z0-9][A-Za-z0-9_-]*")
 private val ANT_MAIN_SOURCE = """
     public final class Main {
@@ -474,18 +577,69 @@ private fun antBuildFile(projectName: String) = $$"""
     </project>
 """.trimIndent() + "\n"
 
-private fun antConfiguredFlags(context: PluginContext): String = buildString {
-    if (context.settings.getBoolean("verboseOutput", false)) append(" -v")
-    if (context.settings.getBoolean("keepGoing", false)) append(" -k")
-    val extra = context.settings.getString("extraArgs", "").trim()
-    if (extra.isNotEmpty()) {
-        append(' ')
-        append(extra)
+private fun antBuildFileName(context: PluginContext): String =
+    context.settings.getString("buildFile", "build.xml").trim().ifEmpty { "build.xml" }
+
+private fun antConfiguredArgs(context: PluginContext): List<String> = buildList {
+    val buildFile = antBuildFileName(context)
+    if (buildFile != "build.xml") {
+        add("-f")
+        add(buildFile)
     }
+    if (context.settings.getBoolean("verboseOutput", false)) add("-v")
+    if (context.settings.getBoolean("quietMode", false)) add("-q")
+    if (context.settings.getBoolean("keepGoing", false)) add("-k")
+    addAll(splitAntShellArguments(context.settings.getString("extraArgs", "")))
 }
 
-private fun antProjectName(projectRoot: File): String? {
-    val buildXml = projectRoot.resolve("build.xml")
+private fun antConfiguredEnvironment(context: PluginContext): Map<String, String> {
+    val opts = context.settings.getString("antOpts", "").trim()
+    return if (opts.isNotEmpty()) mapOf("ANT_OPTS" to opts) else emptyMap()
+}
+
+internal fun antShellCommand(context: PluginContext?, targets: List<String>): String {
+    val args = if (context != null) antConfiguredArgs(context) + targets else targets
+    val opts = context?.settings?.getString("antOpts", "")?.trim().orEmpty()
+    val prefix = if (opts.isNotEmpty()) "ANT_OPTS=${opts.shellQuote()} " else ""
+    val joined = args.joinToString(" ") { arg ->
+        if (arg.all { it.isLetterOrDigit() || it in "-_.:/=" }) arg else arg.shellQuote()
+    }
+    return if (joined.isEmpty()) "${prefix}ant" else "${prefix}ant $joined"
+}
+
+private fun String.shellQuote(): String = "'${replace("'", "'\"'\"'")}'"
+
+internal fun splitAntShellArguments(raw: String): List<String> {
+    if (raw.isBlank()) return emptyList()
+    val out = mutableListOf<String>()
+    val current = StringBuilder()
+    var inSingle = false
+    var inDouble = false
+    var escaped = false
+    for (ch in raw) {
+        when {
+            escaped -> {
+                current.append(ch)
+                escaped = false
+            }
+            ch == '\\' && !inSingle -> escaped = true
+            ch == '\'' && !inDouble -> inSingle = !inSingle
+            ch == '"' && !inSingle -> inDouble = !inDouble
+            ch.isWhitespace() && !inSingle && !inDouble -> {
+                if (current.isNotEmpty()) {
+                    out += current.toString()
+                    current.setLength(0)
+                }
+            }
+            else -> current.append(ch)
+        }
+    }
+    if (current.isNotEmpty()) out += current.toString()
+    return out
+}
+
+private fun antProjectName(projectRoot: File, buildFileName: String = "build.xml"): String? {
+    val buildXml = projectRoot.resolve(buildFileName)
     if (!buildXml.isFile) return null
     val text = runCatching { buildXml.readText() }.getOrDefault("")
     return Regex("""<project\b[^>]*\bname\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
@@ -493,6 +647,7 @@ private fun antProjectName(projectRoot: File): String? {
 }
 
 private class AntProjectActionProvider(
+    private val context: PluginContext,
     private val commands: CommandExecutionService
 ) : ProjectActionProvider {
     override val id = "org.cosmicide.plugins.ant.actions"
@@ -514,12 +669,14 @@ private class AntProjectActionProvider(
     ): ProjectActionResult {
         val target = request.actionId
         require(target in setOf("clean", "jar", "test")) { "Unsupported Ant action: $target" }
-        reporter.report(OperationUpdate("Running ant $target…\n"))
+        val args = antConfiguredArgs(context) + target
+        reporter.report(OperationUpdate("Running ant ${args.joinToString(" ")}…\n"))
         val result = commands.execute(
             CommandRequest(
                 command = "ant",
-                arguments = listOf(target),
-                workingDirectory = request.project.root
+                arguments = args,
+                workingDirectory = request.project.root,
+                environment = antConfiguredEnvironment(context)
             )
         ) { chunk ->
             reporter.report(OperationUpdate(chunk, kind = OperationMessageKind.OUTPUT))

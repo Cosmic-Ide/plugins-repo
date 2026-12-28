@@ -49,6 +49,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -56,9 +58,9 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import org.cosmicide.plugin.api.PluginSettings
 import org.cosmicide.plugins.vnc.rfb.RfbClient
 import org.cosmicide.plugins.vnc.rfb.X11Keysyms
 import org.cosmicide.plugins.vnc.server.VncServerManager
@@ -68,12 +70,23 @@ import org.cosmicide.project.Project
 fun VncPreviewContent(
     project: Project,
     serverManager: VncServerManager,
+    settings: PluginSettings? = null,
     modifier: Modifier = Modifier
 ) {
     val scope = rememberCoroutineScope()
+    val clipboard = LocalClipboardManager.current
+
+    val port = remember(serverManager) { serverManager.currentPort() }
+    val displayNum = remember(serverManager) { serverManager.currentDisplayNumber() }
+    val clipboardSync = remember(settings) {
+        settings?.getBoolean(VncServerManager.KEY_CLIPBOARD_SYNC, true) ?: true
+    }
+    var fitToScreen by remember(settings) {
+        mutableStateOf((settings?.getString(VncServerManager.KEY_SCALING_MODE, "fit") ?: "fit") == "fit")
+    }
 
     var vncConnected by remember { mutableStateOf(false) }
-    var vncStatusMessage by remember { mutableStateOf("Connecting to X11 / VNC (:1)...") }
+    var vncStatusMessage by remember { mutableStateOf("Connecting to X11 / VNC (:$displayNum)...") }
     var frameVersion by remember { mutableIntStateOf(0) }
     var currentBitmap by remember { mutableStateOf<Bitmap?>(null) }
 
@@ -81,15 +94,25 @@ fun VncPreviewContent(
     var showKeyboardBar by remember { mutableStateOf(false) }
     var showConsoleLogs by remember { mutableStateOf(false) }
     var keyInputText by remember { mutableStateOf("") }
+    var ctrlHeld by remember { mutableStateOf(false) }
+    var altHeld by remember { mutableStateOf(false) }
+    var shiftHeld by remember { mutableStateOf(false) }
     val consoleLogs = remember { mutableStateListOf<String>() }
 
-    val rfbClient = remember {
+    fun appendLog(msg: String) {
+        consoleLogs.add(msg)
+        if (consoleLogs.size > 200) {
+            consoleLogs.removeAt(0)
+        }
+    }
+
+    val rfbClient = remember(port) {
         RfbClient(
             host = "127.0.0.1",
-            port = VncServerManager.RFB_PORT,
+            port = port,
             onConnected = { w, h, _ ->
                 vncConnected = true
-                vncStatusMessage = "DISPLAY=:1 (${w}×${h})"
+                vncStatusMessage = "DISPLAY=:$displayNum (${w}×${h})"
             },
             onDisconnected = { reason ->
                 vncConnected = false
@@ -98,33 +121,37 @@ fun VncPreviewContent(
             onFrameUpdated = { bm ->
                 currentBitmap = bm
                 frameVersion++
+            },
+            onServerCutText = { cutText ->
+                if (clipboardSync && cutText.isNotEmpty()) {
+                    clipboard.setText(AnnotatedString(cutText))
+                }
             }
         )
     }
 
-    // Auto-start VNC Server (:1) and connect RFB client when tab is displayed
-    LaunchedEffect(Unit) {
-        scope.launch(Dispatchers.IO) {
-            serverManager.configureDisplayEnvironment()
-            val isRunning = serverManager.isServerRunning()
-            if (!isRunning) {
-                consoleLogs.add("[VNC] Starting TigerVNC / Xvnc on DISPLAY=:1 (port 5901)...\n")
-                val startResult = serverManager.startServer(project.root)
-                if (startResult.isFailure) {
-                    val errMsg = startResult.exceptionOrNull()?.message ?: "Unknown error"
-                    consoleLogs.add("[VNC] Error: $errMsg\n")
-                    vncStatusMessage = "VNC server start failed — see Logs"
-                    return@launch
-                }
+    LaunchedEffect(rfbClient) {
+        serverManager.configureDisplayEnvironment()
+        val isRunning = serverManager.isServerRunning(port = port)
+        if (!isRunning) {
+            appendLog("[VNC] Starting TigerVNC / Xvnc on DISPLAY=:$displayNum (port $port)...\n")
+            val startResult = serverManager.startServer(project.root)
+            if (startResult.isFailure) {
+                val errMsg = startResult.exceptionOrNull()?.message ?: "Unknown error"
+                appendLog("[VNC] Error: $errMsg\n")
+                vncStatusMessage = "VNC server start failed — see Logs"
+                return@LaunchedEffect
             }
-            consoleLogs.add("[VNC] DISPLAY=:1 ready. Connecting RFB viewer...\n")
-            rfbClient.start(scope)
         }
+        appendLog("[VNC] DISPLAY=:$displayNum ready. Connecting RFB viewer...\n")
+        rfbClient.start(scope)
     }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(rfbClient) {
         onDispose {
-            // Only disconnect the UI viewer when switching tabs; keep Xvnc :1 and GUI apps running!
+            if (ctrlHeld) rfbClient.sendKeyEvent(X11Keysyms.CONTROL_L, false)
+            if (altHeld) rfbClient.sendKeyEvent(X11Keysyms.ALT_L, false)
+            if (shiftHeld) rfbClient.sendKeyEvent(X11Keysyms.SHIFT_L, false)
             rfbClient.stop()
         }
     }
@@ -134,44 +161,53 @@ fun VncPreviewContent(
         color = MaterialTheme.colorScheme.background
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Toolbar
             VncToolbar(
                 vncConnected = vncConnected,
                 vncStatusMessage = vncStatusMessage,
                 rightClickMode = rightClickMode,
+                fitToScreen = fitToScreen,
                 showKeyboardBar = showKeyboardBar,
                 showConsole = showConsoleLogs,
                 onToggleRightClick = { rightClickMode = !rightClickMode },
+                onToggleScaling = { fitToScreen = !fitToScreen },
                 onToggleKeyboard = { showKeyboardBar = !showKeyboardBar },
                 onToggleConsole = { showConsoleLogs = !showConsoleLogs },
+                onPasteClipboard = {
+                    val clip = clipboard.getText()?.text
+                    if (!clip.isNullOrEmpty()) {
+                        rfbClient.sendClientCutText(clip)
+                    }
+                },
                 onReconnect = {
-                    scope.launch(Dispatchers.IO) {
+                    scope.launch {
                         rfbClient.stop()
                         serverManager.startServer(project.root)
                         rfbClient.start(scope)
                     }
                 },
                 onRestartServer = {
-                    scope.launch(Dispatchers.IO) {
-                        consoleLogs.add("[VNC] Restarting Xvnc server on :1...\n")
+                    scope.launch {
+                        appendLog("[VNC] Restarting Xvnc server on :$displayNum...\n")
                         rfbClient.stop()
                         serverManager.stopServer(project.root)
                         delay(400)
                         val res = serverManager.startServer(project.root)
                         if (res.isFailure) {
-                            consoleLogs.add("[VNC] Error: ${res.exceptionOrNull()?.message}\n")
+                            appendLog("[VNC] Error: ${res.exceptionOrNull()?.message}\n")
                         } else {
-                            consoleLogs.add("[VNC] Server restarted on DISPLAY=:1\n")
+                            appendLog("[VNC] Server restarted on DISPLAY=:$displayNum\n")
                             rfbClient.start(scope)
                         }
                     }
                 }
             )
 
-            // Optional Keyboard Input Bar
             if (showKeyboardBar) {
                 VncKeyboardBar(
                     text = keyInputText,
+                    ctrlHeld = ctrlHeld,
+                    altHeld = altHeld,
+                    shiftHeld = shiftHeld,
                     onTextChange = { keyInputText = it },
                     onSendText = {
                         if (keyInputText.isNotEmpty()) {
@@ -179,32 +215,35 @@ fun VncPreviewContent(
                             keyInputText = ""
                         }
                     },
-                    onSendKey = { keysym ->
-                        rfbClient.sendKeyStroke(keysym)
+                    onToggleCtrl = {
+                        ctrlHeld = !ctrlHeld
+                        rfbClient.sendKeyEvent(X11Keysyms.CONTROL_L, ctrlHeld)
                     },
+                    onToggleAlt = {
+                        altHeld = !altHeld
+                        rfbClient.sendKeyEvent(X11Keysyms.ALT_L, altHeld)
+                    },
+                    onToggleShift = {
+                        shiftHeld = !shiftHeld
+                        rfbClient.sendKeyEvent(X11Keysyms.SHIFT_L, shiftHeld)
+                    },
+                    onSendKey = { keysym -> rfbClient.sendKeyStroke(keysym) },
                     onSendCtrlC = {
                         rfbClient.sendKeyEvent(X11Keysyms.CONTROL_L, down = true)
                         rfbClient.sendKeyStroke('c'.code)
                         rfbClient.sendKeyEvent(X11Keysyms.CONTROL_L, down = false)
                     },
                     onScrollUp = {
-                        rfbClient.sendPointerEvent(
-                            rfbClient.width / 2,
-                            rfbClient.height / 2,
-                            buttonMask = 8
-                        )
+                        rfbClient.sendPointerEvent(rfbClient.width / 2, rfbClient.height / 2, buttonMask = 8)
+                        rfbClient.sendPointerEvent(rfbClient.width / 2, rfbClient.height / 2, buttonMask = 0)
                     },
                     onScrollDown = {
-                        rfbClient.sendPointerEvent(
-                            rfbClient.width / 2,
-                            rfbClient.height / 2,
-                            buttonMask = 16
-                        )
+                        rfbClient.sendPointerEvent(rfbClient.width / 2, rfbClient.height / 2, buttonMask = 16)
+                        rfbClient.sendPointerEvent(rfbClient.width / 2, rfbClient.height / 2, buttonMask = 0)
                     }
                 )
             }
 
-            // Main Display Area
             Box(
                 modifier = Modifier
                     .weight(1f)
@@ -213,11 +252,12 @@ fun VncPreviewContent(
                 contentAlignment = Alignment.Center
             ) {
                 val bm = currentBitmap
-                if (bm != null && vncConnected) {
+                if (bm != null && !bm.isRecycled && vncConnected) {
                     VncCanvas(
                         bitmap = bm,
                         frameVersion = frameVersion,
                         rightClickMode = rightClickMode,
+                        fitToScreen = fitToScreen,
                         onPointerEvent = { x, y, mask ->
                             rfbClient.sendPointerEvent(x, y, mask)
                         },
@@ -234,21 +274,17 @@ fun VncPreviewContent(
                             modifier = Modifier.size(36.dp)
                         )
                         Spacer(modifier = Modifier.height(16.dp))
-                        Text(
-                            text = vncStatusMessage,
-                            color = Color.White,
-                            fontSize = 14.sp
-                        )
+                        Text(text = vncStatusMessage, color = Color.White, fontSize = 14.sp)
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            text = "Run any GUI app using the IDE Run button or terminal (DISPLAY=:1)",
+                            text = "Run any GUI app using the IDE Run button or terminal (DISPLAY=:$displayNum)",
                             color = Color.LightGray,
                             fontSize = 12.sp
                         )
                         Spacer(modifier = Modifier.height(12.dp))
                         OutlinedButton(
                             onClick = {
-                                scope.launch(Dispatchers.IO) {
+                                scope.launch {
                                     serverManager.startServer(project.root)
                                     rfbClient.start(scope)
                                 }
@@ -260,7 +296,6 @@ fun VncPreviewContent(
                 }
             }
 
-            // Collapsible Console Logs Drawer
             if (showConsoleLogs) {
                 Surface(
                     modifier = Modifier
@@ -280,7 +315,7 @@ fun VncPreviewContent(
                     ) {
                         Text(
                             text = if (consoleLogs.isEmpty()) {
-                                "[VNC] DISPLAY=:1 is configured for all IDE Run commands and terminals.\n"
+                                "[VNC] DISPLAY=:$displayNum is configured for all IDE Run commands and terminals.\n"
                             } else {
                                 consoleLogs.joinToString("")
                             },
@@ -300,11 +335,14 @@ private fun VncToolbar(
     vncConnected: Boolean,
     vncStatusMessage: String,
     rightClickMode: Boolean,
+    fitToScreen: Boolean,
     showKeyboardBar: Boolean,
     showConsole: Boolean,
     onToggleRightClick: () -> Unit,
+    onToggleScaling: () -> Unit,
     onToggleKeyboard: () -> Unit,
     onToggleConsole: () -> Unit,
+    onPasteClipboard: () -> Unit,
     onReconnect: () -> Unit,
     onRestartServer: () -> Unit
 ) {
@@ -321,7 +359,6 @@ private fun VncToolbar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            // Status Dot
             Box(
                 modifier = Modifier
                     .size(10.dp)
@@ -330,55 +367,35 @@ private fun VncToolbar(
                         shape = CircleShape
                     )
             )
-
             Text(
                 text = vncStatusMessage,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
                 color = MaterialTheme.colorScheme.onSurface
             )
-
-            // Click Mode Toggle
             FilterChip(
                 selected = rightClickMode,
                 onClick = onToggleRightClick,
-                label = {
-                    Text(
-                        if (rightClickMode) "Right Click" else "Left Click",
-                        fontSize = 11.sp
-                    )
-                }
+                label = { Text(if (rightClickMode) "Right Click" else "Left Click", fontSize = 11.sp) }
             )
-
-            // Keyboard Toggle
-            FilledTonalButton(
-                onClick = onToggleKeyboard,
-                contentPadding = ButtonDefaults.ContentPadding
-            ) {
+            FilterChip(
+                selected = !fitToScreen,
+                onClick = onToggleScaling,
+                label = { Text(if (fitToScreen) "Fit" else "1:1", fontSize = 11.sp) }
+            )
+            FilledTonalButton(onClick = onToggleKeyboard) {
                 Text(if (showKeyboardBar) "Hide Keys" else "Keys", fontSize = 11.sp)
             }
-
-            // Console Toggle
-            FilledTonalButton(
-                onClick = onToggleConsole,
-                contentPadding = ButtonDefaults.ContentPadding
-            ) {
+            OutlinedButton(onClick = onPasteClipboard) {
+                Text("Paste", fontSize = 11.sp)
+            }
+            FilledTonalButton(onClick = onToggleConsole) {
                 Text(if (showConsole) "Hide Log" else "Logs", fontSize = 11.sp)
             }
-
-            // Reconnect Viewer
-            OutlinedButton(
-                onClick = onReconnect,
-                contentPadding = ButtonDefaults.ContentPadding
-            ) {
+            OutlinedButton(onClick = onReconnect) {
                 Text("Reconnect", fontSize = 11.sp)
             }
-
-            // Server Restart
-            OutlinedButton(
-                onClick = onRestartServer,
-                contentPadding = ButtonDefaults.ContentPadding
-            ) {
+            OutlinedButton(onClick = onRestartServer) {
                 Text("Reset VNC", fontSize = 11.sp)
             }
         }
@@ -390,12 +407,15 @@ private fun VncCanvas(
     bitmap: Bitmap,
     frameVersion: Int,
     rightClickMode: Boolean,
+    fitToScreen: Boolean,
     onPointerEvent: (x: Int, y: Int, buttonMask: Int) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val imageBitmap = remember(bitmap, frameVersion) { bitmap.asImageBitmap() }
+
     Canvas(
         modifier = modifier
-            .pointerInput(bitmap, rightClickMode) {
+            .pointerInput(bitmap, rightClickMode, fitToScreen) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     val bw = bitmap.width.toFloat()
@@ -404,12 +424,11 @@ private fun VncCanvas(
 
                     val canvasW = size.width.toFloat()
                     val canvasH = size.height.toFloat()
-                    val scale = minOf(canvasW / bw, canvasH / bh)
+                    val scale = if (fitToScreen) minOf(canvasW / bw, canvasH / bh) else 1f
                     val rw = bw * scale
                     val rh = bh * scale
                     val ox = (canvasW - rw) / 2f
                     val oy = (canvasH - rh) / 2f
-
                     val activeMask = if (rightClickMode) 4 else 1
 
                     fun mapCoords(pos: Offset): Pair<Int, Int> {
@@ -420,13 +439,18 @@ private fun VncCanvas(
 
                     val (vx, vy) = mapCoords(down.position)
                     onPointerEvent(vx, vy, activeMask)
+                    var lastSentMs = System.currentTimeMillis()
 
                     while (true) {
                         val event = awaitPointerEvent()
                         val change = event.changes.firstOrNull() ?: break
                         if (change.pressed) {
-                            val (cx, cy) = mapCoords(change.position)
-                            onPointerEvent(cx, cy, activeMask)
+                            val now = System.currentTimeMillis()
+                            if (now - lastSentMs >= 16L) {
+                                lastSentMs = now
+                                val (cx, cy) = mapCoords(change.position)
+                                onPointerEvent(cx, cy, activeMask)
+                            }
                             change.consume()
                         } else {
                             val (ux, uy) = mapCoords(change.position)
@@ -438,20 +462,17 @@ private fun VncCanvas(
                 }
             }
     ) {
-        // FrameVersion reference ensures Canvas redraws whenever a new frame arrives
         if (frameVersion < 0) return@Canvas
-
-        val bw = bitmap.width.toFloat()
-        val bh = bitmap.height.toFloat()
+        val bw = imageBitmap.width.toFloat()
+        val bh = imageBitmap.height.toFloat()
         if (bw > 0 && bh > 0) {
-            val scale = minOf(size.width / bw, size.height / bh)
+            val scale = if (fitToScreen) minOf(size.width / bw, size.height / bh) else 1f
             val rw = (bw * scale).toInt()
             val rh = (bh * scale).toInt()
             val ox = ((size.width - rw) / 2f).toInt()
             val oy = ((size.height - rh) / 2f).toInt()
-
             drawImage(
-                image = bitmap.asImageBitmap(),
+                image = imageBitmap,
                 dstOffset = IntOffset(ox, oy),
                 dstSize = IntSize(rw, rh)
             )
@@ -462,8 +483,14 @@ private fun VncCanvas(
 @Composable
 private fun VncKeyboardBar(
     text: String,
+    ctrlHeld: Boolean,
+    altHeld: Boolean,
+    shiftHeld: Boolean,
     onTextChange: (String) -> Unit,
     onSendText: () -> Unit,
+    onToggleCtrl: () -> Unit,
+    onToggleAlt: () -> Unit,
+    onToggleShift: () -> Unit,
     onSendKey: (Int) -> Unit,
     onSendCtrlC: () -> Unit,
     onScrollUp: () -> Unit,
@@ -474,7 +501,6 @@ private fun VncKeyboardBar(
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
-            // Text Input row
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
@@ -489,24 +515,26 @@ private fun VncKeyboardBar(
                     keyboardActions = KeyboardActions(onSend = { onSendText() })
                 )
                 Spacer(modifier = Modifier.width(6.dp))
-                Button(onClick = onSendText) {
-                    Text("Send", fontSize = 12.sp)
-                }
+                Button(onClick = onSendText) { Text("Send", fontSize = 12.sp) }
             }
 
-            // Quick keys row
             val keyScroll = rememberScrollState()
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(keyScroll)
                     .padding(top = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
+                FilterChip(selected = ctrlHeld, onClick = onToggleCtrl, label = { Text("Ctrl", fontSize = 11.sp) })
+                FilterChip(selected = altHeld, onClick = onToggleAlt, label = { Text("Alt", fontSize = 11.sp) })
+                FilterChip(selected = shiftHeld, onClick = onToggleShift, label = { Text("Shift", fontSize = 11.sp) })
                 KeyButton("Esc") { onSendKey(X11Keysyms.ESCAPE) }
                 KeyButton("Tab") { onSendKey(X11Keysyms.TAB) }
                 KeyButton("Enter") { onSendKey(X11Keysyms.RETURN) }
                 KeyButton("Bksp") { onSendKey(X11Keysyms.BACKSPACE) }
+                KeyButton("Del") { onSendKey(X11Keysyms.DELETE) }
                 KeyButton("Space") { onSendKey(X11Keysyms.SPACE) }
                 KeyButton("Ctrl+C") { onSendCtrlC() }
                 KeyButton("↑") { onSendKey(X11Keysyms.UP) }

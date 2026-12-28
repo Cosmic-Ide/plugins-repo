@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "id": "org.cosmicide.plugins.git",
+  "name": "Git Source Control",
+  "version": "1.0.0",
+  "entryClass": "org.cosmicide.plugins.git.GitPlugin",
+  "description": "Full-featured Git version control with staged changes, inline diffs, branches, tags, stash, blame, history, remotes, and gutter diff indicators.",
+  "detailedDescription": "## Git Source Control\n\nComplete Git version control baked directly into Cosmic IDE's editor, tool window, status bar, and command palette.\n\n### Features\n\n- **Changes & Staging**: View staged, unstaged, untracked, and conflicted files with one-tap stage, unstage, discard, clean, and conflict resolution (`Ours` / `Theirs`)\n- **Commit Composer**: Write commit messages with Conventional Commit quick-prefix chips, `--amend`, `--signoff`, and Commit & Push\n- **Inline Diff Viewer**: Inspect unified diffs with syntax-colored additions, deletions, hunk headers, and editor gutter diff hunks\n- **Branches & Tags**: Create, checkout, rename, merge, rebase, and delete local/remote branches, plus lightweight and annotated tags\n- **History & Blame**: Searchable commit log with changed-files inspection, cherry-pick, revert, reset (`soft`/`mixed`/`hard`), and per-file Git Blame\n- **Stash & Remotes**: Save/apply/pop/drop stashes, manage remotes, configure Git identity, safe directories, PAT credentials, and `.gitignore` templates\n- **Clone & Commands**: Clone repositories from the home screen and run Git actions from the Command Palette\n\n### Setup\n\nRun **Install Git & OpenSSH** once if `git` is not already installed.",
+  "author": "Cosmic IDE",
+  "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/git-support",
+  "classPath": [
+    "plugin.apk"
+  ],
+  "compatibility": {
+    "pluginApi": {
+      "minInclusive": "1.1.0",
+      "maxExclusive": "2.0.0"
+    },
+    "ideApi": {
+      "minInclusive": "1.1.0",
+      "maxExclusive": "2.0.0"
+    }
+  },
+  "capabilities": [
+    "process.execute",
+    "project.create",
+    "ui.screen",
+    "ui.settings",
+    "ui.statusBar",
+    "ui.notifications",
+    "editor.action",
+    "editor.events",
+    "commands.register",
+    "vcs.provider",
+    "workspace.read",
+    "workspace.write",
+    "terminal.open"
+  ]
+}

@@ -1,7 +1,10 @@
 package org.cosmicide.plugins.go
 
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 import org.cosmicide.command.IdeCommand
 import org.cosmicide.command.registerCommands
 import org.cosmicide.editor.EditorAction
@@ -16,6 +19,7 @@ import org.cosmicide.editor.LspServerDefinition
 import org.cosmicide.editor.LspServerProvider
 import org.cosmicide.editor.LspServerRequest
 import org.cosmicide.editor.TreeSitterGrammarProvider
+import org.cosmicide.editor.registerTreeSitterGrammar
 import org.cosmicide.plugin.api.CosmicPlugin
 import org.cosmicide.plugin.api.PluginContext
 import org.cosmicide.plugin.api.PluginLogger
@@ -79,10 +83,19 @@ class GoPlugin : CosmicPlugin by plugin(
         val commandService = context.services.require(IdeServices.COMMAND_EXECUTION)
         val processService = context.services.require(IdeServices.TOOL_PROCESS)
 
-        context.register(
-            point = EditorExtensionPoints.TREE_SITTER_PROVIDER,
-            extension = GoTreeSitterGrammarProvider,
-            priority = 350
+        val goTreeSitterPointer = runCatching { GoTreeSitterNative.languagePointer() }
+            .onFailure { error ->
+                context.logger.warn("Go Tree-sitter grammar could not be loaded", error)
+            }
+            .getOrDefault(0L)
+        context.registerTreeSitterGrammar(
+            id = "org.cosmicide.plugins.go.treesitter",
+            displayName = "Go Tree-sitter highlighting",
+            languageId = "go",
+            highlightQuery = GoTreeSitterGrammarProvider.highlightQuery,
+            languagePointer = goTreeSitterPointer,
+            priority = 350,
+            "go"
         )
         context.register(
             point = EditorExtensionPoints.LSP_SERVER_PROVIDER,
@@ -111,12 +124,12 @@ class GoPlugin : CosmicPlugin by plugin(
         )
         context.register(
             point = ProjectExtensionPoints.COMMAND_PROVIDER,
-            extension = GoProjectCommandProvider,
+            extension = GoProjectCommandProvider(context),
             priority = 350
         )
         context.register(
             point = ProjectExtensionPoints.TASK_PROVIDER,
-            extension = GoProjectTaskProvider,
+            extension = GoProjectTaskProvider(context),
             priority = 350
         )
         context.register(
@@ -132,9 +145,17 @@ class GoPlugin : CosmicPlugin by plugin(
         context.registerSettingsSchema(
             id = "org.cosmicide.plugins.go.settings",
             label = "Go & gopls",
-            description = "Configure gopls staticcheck, gofumpt formatting, and inlay hints"
+            description = "Configure gopls staticcheck, gofumpt formatting, inlay hints, and test verbosity"
         ) {
             section("gopls") {
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "enableLsp",
+                        title = "Enable gopls language server",
+                        summary = "Provide diagnostics, completion, and refactoring via gopls",
+                        defaultValue = true
+                    )
+                )
                 add(
                     PluginSettingSpec.Toggle(
                         key = "staticcheck",
@@ -145,9 +166,17 @@ class GoPlugin : CosmicPlugin by plugin(
                 )
                 add(
                     PluginSettingSpec.Toggle(
+                        key = "enableFormatter",
+                        title = "Enable Go formatting",
+                        summary = "Format Go files using gofumpt or gofmt",
+                        defaultValue = true
+                    )
+                )
+                add(
+                    PluginSettingSpec.Toggle(
                         key = "gofumpt",
                         title = "Use stricter gofumpt formatting",
-                        summary = "Format with gofumpt rules in gopls",
+                        summary = "Format with gofumpt rules when available (falls back to gofmt)",
                         defaultValue = false
                     )
                 )
@@ -375,7 +404,8 @@ private class GoplsProvider(
     override val priority = 350
 
     override fun supports(request: LspServerRequest): Boolean =
-        request.extension.equals("go", ignoreCase = true)
+        context.settings.getBoolean("enableLsp", true) &&
+                request.extension.equals("go", ignoreCase = true)
 
     override fun createDefinition(request: LspServerRequest): LspServerDefinition =
         LspServerDefinition(
@@ -399,36 +429,55 @@ private class GoFmtFormatterProvider(
     private val context: PluginContext
 ) : EditorFormatterProvider {
     override val id = "org.cosmicide.plugins.go.formatter"
-    override val displayName = "gofmt"
-    override val description = "Formats Go files with gofmt"
+    override val displayName = "gofmt / gofumpt"
+    override val description = "Formats Go files with gofumpt or gofmt"
     override val priority = 300
 
+    private val availabilityCache = ConcurrentHashMap<String, Pair<Long, Boolean>>()
+
     override fun supports(request: EditorFormatterRequest): Boolean =
-        request.file.extension.equals("go", ignoreCase = true)
+        context.settings.getBoolean("enableFormatter", true) &&
+                request.file.extension.equals("go", ignoreCase = true)
 
     override fun format(request: EditorFormatterRequest): EditorFormatterResult = runBlocking {
         formatAsync(request)
     }
 
     override suspend fun formatAsync(request: EditorFormatterRequest): EditorFormatterResult {
+        if (!context.settings.getBoolean("enableFormatter", true)) {
+            return EditorFormatterResult(request.text)
+        }
         val workDir = request.project?.root ?: request.file.parentFile ?: File("/")
-        if (!commands.isCommandAvailable(
-                "gofmt",
-                workDir
-            )
-        ) return EditorFormatterResult(request.text)
+        val preferGofumpt = context.settings.getBoolean("gofumpt", false)
+        val formatterTool = when {
+            preferGofumpt && isAvailable("gofumpt", workDir) -> "gofumpt"
+            isAvailable("gofmt", workDir) -> "gofmt"
+            else -> return EditorFormatterResult(request.text)
+        }
         val tempFile = context.storage.resolveCache("gofmt-${System.nanoTime()}.go")
-        return try {
-            tempFile.parentFile?.mkdirs()
-            tempFile.writeText(request.text)
-            val res = commands.execute(
-                CommandRequest("gofmt", listOf("-w", tempFile.absolutePath), workDir)
-            )
-            if (res.successful) EditorFormatterResult(tempFile.readText()) else EditorFormatterResult(
-                request.text
-            )
-        } finally {
-            runCatching { tempFile.delete() }
+        return withContext(Dispatchers.IO) {
+            try {
+                tempFile.parentFile?.mkdirs()
+                tempFile.writeText(request.text)
+                val res = commands.execute(
+                    CommandRequest(formatterTool, listOf("-w", tempFile.absolutePath), workDir)
+                )
+                if (res.successful) EditorFormatterResult(tempFile.readText()) else EditorFormatterResult(
+                    request.text
+                )
+            } finally {
+                runCatching { tempFile.delete() }
+            }
+        }
+    }
+
+    private suspend fun isAvailable(tool: String, workDir: File): Boolean {
+        val dirKey = runCatching { workDir.canonicalFile.path }.getOrDefault(workDir.absolutePath)
+        val cacheKey = "$tool:$dirKey"
+        val now = System.currentTimeMillis()
+        availabilityCache[cacheKey]?.takeIf { now - it.first < 30_000L }?.let { return it.second }
+        return commands.isCommandAvailable(tool, workDir).also {
+            availabilityCache[cacheKey] = now to it
         }
     }
 }
@@ -479,13 +528,17 @@ private class GoEditorActionProvider(
     }
 }
 
-private object GoProjectTaskProvider : ProjectTaskProvider {
+private class GoProjectTaskProvider(
+    private val context: PluginContext
+) : ProjectTaskProvider {
     override val id = "org.cosmicide.plugins.go.tasks"
     override val displayName = "Go Tasks"
 
     override fun supports(project: Project): Boolean = GoProjectTypeProvider.supports(project.root)
 
     override suspend fun tasks(project: Project): List<ProjectTask> = buildList {
+        val hasGoWork = project.root.resolve("go.work").isFile
+        val testCmd = if (context.settings.getBoolean("testVerbose", true)) "go test -v ./..." else "go test ./..."
         add(
             ProjectTask(
                 "$id.build",
@@ -502,7 +555,7 @@ private object GoProjectTaskProvider : ProjectTaskProvider {
             ProjectTask(
                 "$id.test",
                 "go test ./...",
-                "go test -v ./...",
+                testCmd,
                 "Run all tests",
                 "Verification"
             )
@@ -526,7 +579,12 @@ private object GoProjectTaskProvider : ProjectTaskProvider {
                 "Formatting"
             )
         )
-        add(ProjectTask("$id.modTidy", "go mod tidy", "go mod tidy", "Tidy go.mod", "Dependencies"))
+        if (hasGoWork) {
+            add(ProjectTask("$id.workSync", "go work sync", "go work sync", "Sync go.work workspace", "Dependencies"))
+        }
+        if (project.root.resolve("go.mod").isFile) {
+            add(ProjectTask("$id.modTidy", "go mod tidy", "go mod tidy", "Tidy go.mod", "Dependencies"))
+        }
     }
 }
 
@@ -538,10 +596,15 @@ private class GoProjectActionProvider(
 
     override fun actions(project: Project): List<ProjectAction> {
         if (!GoProjectTypeProvider.supports(project.root)) return emptyList()
-        return listOf(
-            ProjectAction("tidy", "Go: Mod tidy", "Synchronize go.mod and go.sum"),
-            ProjectAction("clean", "Go: Clean", "Remove Go object files")
-        )
+        return buildList {
+            if (project.root.resolve("go.work").isFile) {
+                add(ProjectAction("workSync", "Go: Work sync", "Synchronize go.work workspace"))
+            }
+            if (project.root.resolve("go.mod").isFile) {
+                add(ProjectAction("tidy", "Go: Mod tidy", "Synchronize go.mod and go.sum"))
+            }
+            add(ProjectAction("clean", "Go: Clean", "Remove Go object files"))
+        }
     }
 
     override suspend fun execute(
@@ -549,6 +612,7 @@ private class GoProjectActionProvider(
         reporter: OperationReporter
     ): ProjectActionResult {
         val args = when (request.actionId) {
+            "workSync" -> listOf("work", "sync")
             "tidy" -> listOf("mod", "tidy")
             "clean" -> listOf("clean")
             else -> error("Unsupported Go action: ${request.actionId}")
@@ -635,6 +699,17 @@ private class GoplsConnection(
             start()
         }
     }
+}
+
+private object GoTreeSitterNative {
+    private const val LIBRARY = "go_treesitter"
+
+    init {
+        System.loadLibrary(LIBRARY)
+    }
+
+    @JvmStatic
+    external fun languagePointer(): Long
 }
 
 private object GoTreeSitterGrammarProvider : TreeSitterGrammarProvider {
@@ -776,26 +851,31 @@ private class GoProjectCreationProvider(
     }
 }
 
-private object GoProjectCommandProvider : ProjectCommandProvider {
+private class GoProjectCommandProvider(
+    private val context: PluginContext
+) : ProjectCommandProvider {
     override val id = "org.cosmicide.plugins.go.commands"
     override val displayName = "Go commands"
     override val description = "Build, run, test, format, and maintain Go projects"
 
     override fun commands(project: Project): List<ProjectCommand> {
         if (!GoProjectTypeProvider.supports(project.root)) return emptyList()
-        if (!project.root.resolve("go.mod").isFile) {
-            return listOf(
-                command(
-                    name = "work.sync",
-                    command = "go work sync",
-                    label = "Go workspace sync",
-                    description = "Synchronize workspace module dependencies",
-                    kind = ProjectCommandKind.SYNC
-                )
-            )
-        }
+        val hasGoWork = project.root.resolve("go.work").isFile
+        val hasGoMod = project.root.resolve("go.mod").isFile
+        val testCmd = if (context.settings.getBoolean("testVerbose", true)) "go test -v ./..." else "go test ./..."
 
         return buildList {
+            if (hasGoWork) {
+                add(
+                    command(
+                        name = "work.sync",
+                        command = "go work sync",
+                        label = "Go workspace sync",
+                        description = "Synchronize workspace module dependencies",
+                        kind = ProjectCommandKind.SYNC
+                    )
+                )
+            }
             add(
                 command(
                     name = "build",
@@ -817,7 +897,7 @@ private object GoProjectCommandProvider : ProjectCommandProvider {
             add(
                 command(
                     name = "test",
-                    command = "go test ./...",
+                    command = testCmd,
                     description = "Test all packages"
                 )
             )
@@ -836,45 +916,47 @@ private object GoProjectCommandProvider : ProjectCommandProvider {
                     kind = ProjectCommandKind.BUILD
                 )
             )
-            add(
-                ProjectCommand(
-                    id = "$id.modules",
-                    label = "Modules",
-                    children = listOf(
-                        command(
-                            name = "mod.download",
-                            command = "go mod download",
-                            label = "Download dependencies",
-                            description = "Download modules to the local cache",
-                            kind = ProjectCommandKind.SYNC
-                        ),
-                        command(
-                            name = "mod.tidy",
-                            command = "go mod tidy",
-                            label = "Tidy",
-                            description = "Synchronize go.mod and go.sum with source imports"
-                        ),
-                        command(
-                            name = "mod.verify",
-                            command = "go mod verify",
-                            label = "Verify",
-                            description = "Verify cached module content"
-                        ),
-                        command(
-                            name = "mod.graph",
-                            command = "go mod graph",
-                            label = "Show graph",
-                            description = "Print the module dependency graph"
-                        ),
-                        command(
-                            name = "mod.vendor",
-                            command = "go mod vendor",
-                            label = "Vendor",
-                            description = "Create a vendor directory for dependencies"
+            if (hasGoMod) {
+                add(
+                    ProjectCommand(
+                        id = "$id.modules",
+                        label = "Modules",
+                        children = listOf(
+                            command(
+                                name = "mod.download",
+                                command = "go mod download",
+                                label = "Download dependencies",
+                                description = "Download modules to the local cache",
+                                kind = ProjectCommandKind.SYNC
+                            ),
+                            command(
+                                name = "mod.tidy",
+                                command = "go mod tidy",
+                                label = "Tidy",
+                                description = "Synchronize go.mod and go.sum with source imports"
+                            ),
+                            command(
+                                name = "mod.verify",
+                                command = "go mod verify",
+                                label = "Verify",
+                                description = "Verify cached module content"
+                            ),
+                            command(
+                                name = "mod.graph",
+                                command = "go mod graph",
+                                label = "Show graph",
+                                description = "Print the module dependency graph"
+                            ),
+                            command(
+                                name = "mod.vendor",
+                                command = "go mod vendor",
+                                label = "Vendor",
+                                description = "Create a vendor directory for dependencies"
+                            )
                         )
                     )
                 )
-            )
+            }
             add(
                 ProjectCommand(
                     id = "$id.testing",
@@ -966,7 +1048,7 @@ private fun String.toGoPackageName(): String {
 
 private val GO_INSTALL_COMMAND = """
     set -e
-    pacman -Sy --needed --noconfirm gcc-go gopls
+    pacman -Sy --needed --noconfirm go gopls
 """.trimIndent()
 private val GO_APPLICATION_TEMPLATE = """
     package main

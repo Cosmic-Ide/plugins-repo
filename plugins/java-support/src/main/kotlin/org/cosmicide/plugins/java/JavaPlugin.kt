@@ -15,6 +15,7 @@ import org.cosmicide.editor.LspServerDefinition
 import org.cosmicide.editor.LspServerProvider
 import org.cosmicide.editor.LspServerRequest
 import org.cosmicide.editor.TreeSitterGrammarProvider
+import org.cosmicide.editor.registerTreeSitterGrammar
 import org.cosmicide.plugin.api.CosmicPlugin
 import org.cosmicide.plugin.api.ExtensionPoint
 import org.cosmicide.plugin.api.HostPlatformServices
@@ -57,42 +58,60 @@ import org.cosmicide.ui.registerStatusBarItem
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.util.concurrent.ConcurrentHashMap
 
 class JavaPlugin : CosmicPlugin by plugin(
     id = "org.cosmicide.plugins.java"
 ) {
 
-    private lateinit var pluginDir: String
+    @Volatile
+    private var pluginDir: String? = null
 
     override val setupActions: List<PluginSetupAction>
-        get() = listOf(
-            PluginSetupAction(
-                id = "org.cosmicide.plugins.java.installLSP",
-                label = "Install Java LSP",
-                command = $$"""
-                    set -e
-                    if [ ! -f "$HOME/.sdkman/bin/sdkman-init.sh" ]; then
-                        curl -s "https://get.sdkman.io" | bash
-                    fi
-                    . "$HOME/.sdkman/bin/sdkman-init.sh"
-                    sdk install java
-                    rm -rf "$$pluginDir/jdtls"
-                    mkdir -p "$$pluginDir/jdtls"
-                    curl -fL https://download.eclipse.org/jdtls/snapshots/jdt-language-server-latest.tar.gz | unpigz | tar -x -C "$$pluginDir/jdtls"
-                """.trimIndent(),
-                description = "Install Java JDK and Eclipse JDT Language Server."
+        get() {
+            val baseDir = pluginDir ?: "\$HOME/.local/share/cosmicide/java"
+            return listOf(
+                PluginSetupAction(
+                    id = "org.cosmicide.plugins.java.installLSP",
+                    label = "Install Java LSP",
+                    command = $$"""
+                        set -e
+                        if [ ! -f "$HOME/.sdkman/bin/sdkman-init.sh" ]; then
+                            curl -s "https://get.sdkman.io" | bash
+                        fi
+                        if [ -f "$HOME/.sdkman/etc/config" ]; then
+                            sed -i -e 's/sdkman_auto_answer=false/sdkman_auto_answer=true/g' "$HOME/.sdkman/etc/config" 2>/dev/null || true
+                        fi
+                        export SDKMAN_DIR="$HOME/.sdkman"
+                        . "$HOME/.sdkman/bin/sdkman-init.sh"
+                        sdk install java < /dev/null || true
+                        rm -rf "$$baseDir/jdtls"
+                        mkdir -p "$$baseDir/jdtls"
+                        curl -fL https://download.eclipse.org/jdtls/snapshots/jdt-language-server-latest.tar.gz | unpigz | tar -x -C "$$baseDir/jdtls"
+                    """.trimIndent(),
+                    description = "Install Java JDK and Eclipse JDT Language Server."
+                )
             )
-        )
+        }
 
     override fun activate(context: PluginContext) {
         val processService = context.services.require(IdeServices.TOOL_PROCESS)
 
         pluginDir = context.services.require(HostPlatformServices.PLUGIN_DIRECTORY).absolutePath
 
-        context.register(
-            point = EditorExtensionPoints.TREE_SITTER_PROVIDER,
-            extension = JavaTreeSitterGrammarProvider,
-            priority = 350
+        val javaTreeSitterPointer = runCatching { JavaTreeSitterNative.languagePointer() }
+            .onFailure { error ->
+                context.logger.warn("Java Tree-sitter grammar could not be loaded", error)
+            }
+            .getOrDefault(0L)
+        context.registerTreeSitterGrammar(
+            id = "org.cosmicide.plugins.java.treesitter",
+            displayName = "Java Tree-sitter highlighting",
+            languageId = "java",
+            highlightQuery = JavaTreeSitterGrammarProvider.highlightQuery,
+            languagePointer = javaTreeSitterPointer,
+            priority = 350,
+            "java"
         )
         context.register(
             point = EditorExtensionPoints.LSP_SERVER_PROVIDER,
@@ -125,6 +144,10 @@ class JavaPlugin : CosmicPlugin by plugin(
             priority = 350
         )
         context.events.emit("dap.adapter.register", javaDapDescriptor)
+        context.registerDisposable {
+            context.events.emit("dap.adapter.unregister", mapOf("id" to javaDapDescriptor["id"]))
+            javaProjectCache.clear()
+        }
         val commandService = context.services.require(IdeServices.COMMAND_EXECUTION)
         context.register(
             point = ProjectExtensionPoints.COMMAND_PROVIDER,
@@ -162,6 +185,22 @@ class JavaPlugin : CosmicPlugin by plugin(
             description = "Configure Eclipse JDT Language Server memory, hints, and javac release target"
         ) {
             section("Language Server (JDT LS)") {
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "enableLsp",
+                        title = "Enable JDT LS language server",
+                        summary = "Provide diagnostics, completion, and refactoring via Eclipse JDT LS",
+                        defaultValue = true
+                    )
+                )
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "enableLombok",
+                        title = "Enable Lombok annotation processing",
+                        summary = "Enable Eclipse JDT LS Lombok support for @Data/@Builder projects",
+                        defaultValue = false
+                    )
+                )
                 add(
                     PluginSettingSpec.IntSlider(
                         key = "jdtlsHeapMb",
@@ -380,7 +419,8 @@ private class JavaServerProvider(
     override val priority = 350
 
     override fun supports(request: LspServerRequest): Boolean {
-        return request.extension.equals("java", ignoreCase = true)
+        return pluginContext.settings.getBoolean("enableLsp", true) &&
+                request.extension.equals("java", ignoreCase = true)
     }
 
     override fun createDefinition(
@@ -399,6 +439,17 @@ private class JavaServerProvider(
             initializationTimeoutMillis = 120_000
         )
     }
+}
+
+private object JavaTreeSitterNative {
+    private const val LIBRARY = "java_treesitter"
+
+    init {
+        System.loadLibrary(LIBRARY)
+    }
+
+    @JvmStatic
+    external fun languagePointer(): Long
 }
 
 private object JavaTreeSitterGrammarProvider : TreeSitterGrammarProvider {
@@ -458,6 +509,7 @@ private class JdtServerConnection(
         }
 
         val heapMb = pluginContext.settings.getInt("jdtlsHeapMb", 1024).coerceIn(512, 4096)
+        val enableLombok = pluginContext.settings.getBoolean("enableLombok", false)
 
         process = processes.start(
             CommandRequest(
@@ -474,7 +526,7 @@ private class JdtServerConnection(
                     "-XX:+UseG1GC",
                     "-XX:+TieredCompilation",
                     "-XX:TieredStopAtLevel=1",
-                    "-Dorg.eclipse.jdt.ls.lombok.support=false",
+                    "-Dorg.eclipse.jdt.ls.lombok.support=$enableLombok",
                     "--add-modules=ALL-SYSTEM",
                     "--add-opens",
                     "java.base/java.util=ALL-UNNAMED",
@@ -589,23 +641,44 @@ private fun findStandaloneJavaFiles(root: File): List<File> =
         .filter { it.isFile && it.extension.equals("java", ignoreCase = true) }
         .toList()
 
-private fun isStandaloneJavaProject(root: File): Boolean =
-    !hasManagedBuildTool(root) && findStandaloneJavaFiles(root).isNotEmpty()
+private data class JavaProjectCacheEntry(
+    val stampMs: Long,
+    val standalone: Boolean,
+    val mainClasses: List<String>
+)
 
-private fun discoverJavaMainClasses(root: File): List<String> =
-    findStandaloneJavaFiles(root).mapNotNull { file ->
-        val content = runCatching { file.readText() }.getOrNull() ?: return@mapNotNull null
-        if (!JAVA_MAIN_METHOD_REGEX.containsMatchIn(content)) return@mapNotNull null
-        val pkg = JAVA_PACKAGE_REGEX.find(content)?.groupValues?.get(1)
-        val className = file.nameWithoutExtension
-        if (pkg.isNullOrBlank()) className else "$pkg.$className"
-    }.distinct()
+private val javaProjectCache = ConcurrentHashMap<String, JavaProjectCacheEntry>()
+
+private fun javaProjectSnapshot(root: File): JavaProjectCacheEntry {
+    val key = runCatching { root.canonicalFile.path }.getOrDefault(root.absolutePath)
+    val now = System.currentTimeMillis()
+    javaProjectCache[key]?.takeIf { now - it.stampMs < 4_000L }?.let { return it }
+    val standalone = !hasManagedBuildTool(root) && findStandaloneJavaFiles(root).isNotEmpty()
+    val mainClasses = if (standalone) {
+        findStandaloneJavaFiles(root).mapNotNull { file ->
+            val content = runCatching { file.readText() }.getOrNull() ?: return@mapNotNull null
+            if (!JAVA_MAIN_METHOD_REGEX.containsMatchIn(content)) return@mapNotNull null
+            val pkg = JAVA_PACKAGE_REGEX.find(content)?.groupValues?.get(1)
+            val className = file.nameWithoutExtension
+            if (pkg.isNullOrBlank()) className else "$pkg.$className"
+        }.distinct()
+    } else {
+        emptyList()
+    }
+    return JavaProjectCacheEntry(now, standalone, mainClasses).also {
+        javaProjectCache[key] = it
+    }
+}
+
+private fun isStandaloneJavaProject(root: File): Boolean = javaProjectSnapshot(root).standalone
+
+private fun discoverJavaMainClasses(root: File): List<String> = javaProjectSnapshot(root).mainClasses
 
 private fun javaCompileCommand(context: PluginContext): String {
     val release = context.settings.getString("javacRelease", "auto")
     val releaseFlag =
         if (release != "auto" && release.all(Char::isDigit)) "--release $release " else ""
-    return "mkdir -p build/classes && find . -name '*.java' -not -path './build/*' -not -path './.*' -print0 | xargs -0 javac ${releaseFlag}-d build/classes"
+    return "mkdir -p build/classes && find . -name '*.java' -not -path './build/*' -not -path './.*' -print0 | xargs -r -0 javac ${releaseFlag}-d build/classes"
 }
 
 private fun clearJdtlsCache(context: PluginContext): Boolean {
@@ -699,7 +772,7 @@ private class JavaProjectTaskProvider(
                     ProjectTask(
                         id = "$id.run.${mainClass.replace('.', '_')}",
                         label = "Run $mainClass",
-                        command = "$compileCmd && java -cp build/classes $mainClass",
+                        command = "$compileCmd && java -cp build/classes '${mainClass.replace("'", "'\"'\"'")}'",
                         description = "Compile and run $mainClass",
                         group = "Run"
                     )
@@ -786,7 +859,7 @@ private class JavaEditorActionProvider(
                 description = "Compile and run $mainClass",
                 placement = EditorActionPlacement.RUN_MENU
             ) { ctx ->
-                val cmd = "${javaCompileCommand(context)} && java -cp build/classes $mainClass"
+                val cmd = "${javaCompileCommand(context)} && java -cp build/classes '${mainClass.replace("'", "'\"'\"'")}'"
                 runInTerminal(context, "Run $mainClass", ctx.project.root, cmd)
             }
         )
@@ -807,7 +880,7 @@ private class JavaContextMenuProvider(
                 id = "$id.runMain",
                 label = "Run $mainClass"
             ) { ctx ->
-                val cmd = "${javaCompileCommand(this.context)} && java -cp build/classes $mainClass"
+                val cmd = "${javaCompileCommand(this.context)} && java -cp build/classes '${mainClass.replace("'", "'\"'\"'")}'"
                 runInTerminal(this.context, "Run $mainClass", ctx.project.root, cmd)
             }
         )

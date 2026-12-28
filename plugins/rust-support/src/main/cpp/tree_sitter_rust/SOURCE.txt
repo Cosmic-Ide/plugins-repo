@@ -1,0 +1,2 @@
+Generated Rust Tree-sitter parser from https://github.com/tree-sitter/tree-sitter-rust
+Commit: 77a3747266f4d621d0757825e6b11edcbf991ca5

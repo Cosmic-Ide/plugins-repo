@@ -1,14 +1,26 @@
 package org.cosmicide.plugins.swift
 
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.cosmicide.command.IdeCommand
 import org.cosmicide.command.registerCommands
 import org.cosmicide.editor.EditorExtensionPoints
 import org.cosmicide.editor.EditorFormatterProvider
 import org.cosmicide.editor.EditorFormatterRequest
 import org.cosmicide.editor.EditorFormatterResult
-import org.cosmicide.editor.registerLspServer
+import org.cosmicide.editor.LspServerConnection
+import org.cosmicide.editor.LspServerDefinition
+import org.cosmicide.editor.LspServerProvider
+import org.cosmicide.editor.LspServerRequest
+import org.cosmicide.editor.registerTreeSitterGrammar
+import org.cosmicide.plugin.api.PluginLogger
+import org.cosmicide.project.ToolProcessService
+import java.io.InputStream
+import java.io.OutputStream
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import org.cosmicide.plugin.api.CosmicPlugin
 import org.cosmicide.plugin.api.ExtensionPoint
 import org.cosmicide.plugin.api.PluginContext
@@ -67,6 +79,7 @@ class SwiftPlugin : CosmicPlugin by plugin(
 ) {
     override fun activate(context: PluginContext) {
         val commandService = context.services.require(IdeServices.COMMAND_EXECUTION)
+        val processService = context.services.require(IdeServices.TOOL_PROCESS)
 
         val query =
             SwiftPlugin::class.java.classLoader?.getResourceAsStream("tree-sitter/highlights.scm")
@@ -75,13 +88,26 @@ class SwiftPlugin : CosmicPlugin by plugin(
                     ?.bufferedReader()?.use { it.readText() }
                 ?: error("Swift highlights.scm not found")
 
-        context.registerLspServer(
-            id = "org.cosmicide.plugins.swift.lsp",
-            displayName = "Swift language support"
-        ) {
-            command = "sourcekit-lsp"
-            registerTreeSitter(query, "swift", languageId = "swift")
-        }
+        val swiftTreeSitterPointer = runCatching { SwiftTreeSitterNative.languagePointer() }
+            .onFailure { error ->
+                context.logger.warn("Swift Tree-sitter grammar could not be loaded", error)
+            }
+            .getOrDefault(0L)
+        context.registerTreeSitterGrammar(
+            id = "org.cosmicide.plugins.swift.lsp.treesitter.swift",
+            displayName = "Swift language support TreeSitter (swift)",
+            languageId = "swift",
+            highlightQuery = query,
+            languagePointer = swiftTreeSitterPointer,
+            priority = 350,
+            "swift"
+        )
+
+        context.register(
+            point = EditorExtensionPoints.LSP_SERVER_PROVIDER,
+            extension = SwiftLspServerProvider(processService, context, context.logger, query),
+            priority = 350
+        )
 
         val swiftDapDescriptor = mapOf<String, Any?>(
             "id" to "org.cosmicide.plugins.swift.dap",
@@ -99,6 +125,9 @@ class SwiftPlugin : CosmicPlugin by plugin(
             priority = 350
         )
         context.events.emit("dap.adapter.register", swiftDapDescriptor)
+        context.registerDisposable {
+            context.events.emit("dap.adapter.unregister", mapOf("id" to swiftDapDescriptor["id"]))
+        }
 
         context.register(
             point = EditorExtensionPoints.FORMATTER_PROVIDER,
@@ -117,12 +146,12 @@ class SwiftPlugin : CosmicPlugin by plugin(
         )
         context.register(
             point = ProjectExtensionPoints.COMMAND_PROVIDER,
-            extension = SwiftProjectCommandProvider,
+            extension = SwiftProjectCommandProvider(context),
             priority = 350
         )
         context.register(
             point = ProjectExtensionPoints.TASK_PROVIDER,
-            extension = SwiftProjectTaskProvider,
+            extension = SwiftProjectTaskProvider(context),
             priority = 350
         )
         context.register(
@@ -132,13 +161,13 @@ class SwiftPlugin : CosmicPlugin by plugin(
         )
         context.register(
             point = ProjectExtensionPoints.RUN_CONFIGURATION_PROVIDER,
-            extension = SwiftRunConfigurationProvider,
+            extension = SwiftRunConfigurationProvider(context),
             priority = 350
         )
         context.registerSettingsSchema(
             id = "org.cosmicide.plugins.swift.settings",
             label = "Swift & SPM",
-            description = "Configure Swift Package Manager build configuration"
+            description = "Configure Swift Package Manager build configuration, LSP, and formatting"
         ) {
             section("Swift Package Manager") {
                 add(
@@ -151,6 +180,33 @@ class SwiftPlugin : CosmicPlugin by plugin(
                             PluginSettingSpec.ChoiceOption("debug", "debug"),
                             PluginSettingSpec.ChoiceOption("release", "release")
                         )
+                    )
+                )
+                add(
+                    PluginSettingSpec.Text(
+                        key = "extraSwiftArgs",
+                        title = "Extra Swift build/run flags",
+                        summary = "Additional arguments appended to swift build/run commands",
+                        defaultValue = "",
+                        placeholder = "-Xswiftc -warnings-as-errors"
+                    )
+                )
+            }
+            section("Language Server & Formatting") {
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "enableLsp",
+                        title = "Enable sourcekit-lsp language server",
+                        summary = "Provide diagnostics, completion, and navigation via sourcekit-lsp",
+                        defaultValue = true
+                    )
+                )
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "enableFormatter",
+                        title = "Enable swift-format formatting",
+                        summary = "Format Swift files using swift-format",
+                        defaultValue = true
                     )
                 )
             }
@@ -189,9 +245,10 @@ class SwiftPlugin : CosmicPlugin by plugin(
                                 ),
                                 placeholder = "Select a Swift command…"
                             ) ?: return@launch
+                            val extra = splitSwiftArgs(context.settings.getString("extraSwiftArgs", ""))
                             val args = when (picked.id) {
-                                "build" -> listOf("build", "-c", cfg)
-                                "run" -> listOf("run", "-c", cfg)
+                                "build" -> listOf("build", "-c", cfg) + extra
+                                "run" -> listOf("run", "-c", cfg) + extra
                                 "test" -> listOf("test")
                                 "resolve" -> listOf("package", "resolve")
                                 else -> return@launch
@@ -219,13 +276,18 @@ class SwiftPlugin : CosmicPlugin by plugin(
                 id: String,
                 title: String,
                 description: String,
-                args: List<String>
+                extraEnabled: (File) -> Boolean = { true },
+                argsSupplier: () -> List<String>
             ) = IdeCommand(
                 id = id,
                 title = title,
                 category = "Swift",
                 description = description,
-                isEnabled = { ctx -> ctx.project?.let { SwiftProjectTypeProvider.supports(it.root) } == true },
+                isEnabled = { ctx ->
+                    ctx.project?.let {
+                        SwiftProjectTypeProvider.supports(it.root) && extraEnabled(it.root)
+                    } == true
+                },
                 execute = { ctx ->
                     val activeProject = ctx.project ?: return@IdeCommand
                     val terminal = context.services.get(IdeServices.TERMINAL)
@@ -234,7 +296,7 @@ class SwiftPlugin : CosmicPlugin by plugin(
                         title = title,
                         workingDirectory = activeProject.root,
                         command = "swift",
-                        arguments = args
+                        arguments = argsSupplier()
                     ) == true
                     if (!opened) {
                         ui?.notify(
@@ -249,33 +311,29 @@ class SwiftPlugin : CosmicPlugin by plugin(
                 swiftCommand(
                     "org.cosmicide.plugins.swift.cmd.build",
                     "Swift: Build",
-                    "Build the Swift package",
-                    listOf("build")
-                ),
+                    "Build the Swift package"
+                ) { swiftBuildArgs(context, "build") },
                 swiftCommand(
                     "org.cosmicide.plugins.swift.cmd.run",
                     "Swift: Run",
                     "Build and run the Swift executable",
-                    listOf("run")
-                ),
+                    extraEnabled = ::swiftHasExecutableTarget
+                ) { swiftBuildArgs(context, "run") },
                 swiftCommand(
                     "org.cosmicide.plugins.swift.cmd.test",
                     "Swift: Test",
-                    "Run Swift package tests",
-                    listOf("test")
-                ),
+                    "Run Swift package tests"
+                ) { listOf("test") },
                 swiftCommand(
                     "org.cosmicide.plugins.swift.cmd.resolve",
                     "Swift: Resolve Dependencies",
-                    "Resolve Swift package dependencies",
-                    listOf("package", "resolve")
-                ),
+                    "Resolve Swift package dependencies"
+                ) { listOf("package", "resolve") },
                 swiftCommand(
                     "org.cosmicide.plugins.swift.cmd.clean",
                     "Swift: Clean",
-                    "Clean Swift build artifacts",
-                    listOf("package", "clean")
-                )
+                    "Clean Swift build artifacts"
+                ) { listOf("package", "clean") }
             )
         }
 
@@ -339,7 +397,7 @@ private class SwiftProjectCreationProvider(
         val type = request.values["type"].orEmpty().ifBlank { "executable" }
         require(type == "executable" || type == "library") { "Unsupported package type" }
 
-        root.mkdirs()
+        check(root.mkdirs()) { "Could not create the package directory" }
         reporter.report(OperationUpdate("Creating Swift package…\n"))
         val result = commands.execute(
             CommandRequest(
@@ -371,33 +429,38 @@ private class SwiftProjectCreationProvider(
     }
 }
 
-private object SwiftProjectCommandProvider : ProjectCommandProvider {
+private class SwiftProjectCommandProvider(
+    private val context: PluginContext
+) : ProjectCommandProvider {
     override val id = "org.cosmicide.plugins.swift.commands"
     override val displayName = "Swift commands"
     override val description = "Swift build, run, test, and package management commands"
 
     override fun commands(project: Project): List<ProjectCommand> {
         if (!SwiftProjectTypeProvider.supports(project.root)) return emptyList()
+        val cfgFlags = swiftBuildFlagsString(context)
 
         return buildList {
             add(
                 ProjectCommand(
                     id = "$id.build",
                     label = "Swift build",
-                    command = "swift build",
+                    command = "swift build$cfgFlags",
                     description = "Build the Swift package",
                     kind = ProjectCommandKind.BUILD
                 )
             )
-            add(
-                ProjectCommand(
-                    id = "$id.run",
-                    label = "Swift run",
-                    command = "swift run",
-                    description = "Build and run the Swift executable",
-                    kind = ProjectCommandKind.RUN
+            if (swiftHasExecutableTarget(project.root)) {
+                add(
+                    ProjectCommand(
+                        id = "$id.run",
+                        label = "Swift run",
+                        command = "swift run$cfgFlags",
+                        description = "Build and run the Swift executable",
+                        kind = ProjectCommandKind.RUN
+                    )
                 )
-            )
+            }
             add(
                 ProjectCommand(
                     id = "$id.test",
@@ -445,7 +508,9 @@ private object SwiftProjectCommandProvider : ProjectCommandProvider {
     }
 }
 
-private object SwiftRunConfigurationProvider : RunConfigurationProvider {
+private class SwiftRunConfigurationProvider(
+    private val context: PluginContext
+) : RunConfigurationProvider {
     override val id = "org.cosmicide.plugins.swift.runConfigurations"
     override val displayName = "Swift Run Configurations"
     override val description = "Run configuration for Swift packages"
@@ -454,12 +519,13 @@ private object SwiftRunConfigurationProvider : RunConfigurationProvider {
         SwiftProjectTypeProvider.supports(project.root)
 
     override suspend fun configurations(project: Project): List<RunConfiguration> {
-        if (!supports(project)) return emptyList()
+        if (!supports(project) || !swiftHasExecutableTarget(project.root)) return emptyList()
+        val cfgFlags = swiftBuildFlagsString(context)
         return listOf(
             RunConfiguration(
                 id = "$id.run",
                 name = "Swift: Run",
-                command = "swift run",
+                command = "swift run$cfgFlags",
                 workingDirectory = project.root,
                 description = "Build and run the Swift executable",
                 supportsDebug = true
@@ -473,15 +539,135 @@ private val SWIFT_INSTALL_COMMAND = $$"""
     pacman -Sy --needed --noconfirm libxml2-legacy curl
     ln -sf libncursesw.so.6 /usr/lib/libncurses.so.6
     ARCH="$(uname -m)"
-    curl -sL "https://download.swift.org/swiftly/linux/swiftly-${ARCH}.tar.gz" | tar -xzf - -C /tmp swiftly
+    rm -f /tmp/swiftly
+    curl -fSL "https://download.swift.org/swiftly/linux/swiftly-${ARCH}.tar.gz" | tar -xzf - -C /tmp swiftly
     /tmp/swiftly init --platform ubuntu26.04 --skip-install -y
-    "$HOME/.local/share/swiftly/bin/swiftly" install latest --no-verify -y 2>/dev/null || true
+    "$HOME/.local/share/swiftly/bin/swiftly" install latest --no-verify -y
+    mkdir -p "$HOME/.local/share/swiftly/bin"
     for bin in "$HOME"/.local/share/swiftly/toolchains/*/usr/bin/*; do
         [ -e "$bin" ] || continue
         ln -sf "$bin" "$HOME/.local/share/swiftly/bin/"
         ln -sf "$bin" /usr/bin/
     done
+    command -v swift >/dev/null 2>&1 || { echo "Swift installation did not produce a swift binary" >&2; exit 1; }
 """.trimIndent()
+
+private fun swiftBuildArgs(context: PluginContext, subcommand: String): List<String> = buildList {
+    add(subcommand)
+    val cfg = context.settings.getString("configuration", "debug").ifBlank { "debug" }
+    add("-c")
+    add(cfg)
+    addAll(splitSwiftArgs(context.settings.getString("extraSwiftArgs", "")))
+}
+
+private fun swiftBuildFlagsString(context: PluginContext): String {
+    val cfg = context.settings.getString("configuration", "debug").ifBlank { "debug" }
+    val extra = splitSwiftArgs(context.settings.getString("extraSwiftArgs", ""))
+    return (listOf("-c", cfg) + extra).joinToString(" ", prefix = " ") {
+        "'${it.replace("'", "'\"'\"'")}'"
+    }
+}
+
+private fun splitSwiftArgs(raw: String): List<String> =
+    raw.trim().takeIf { it.isNotEmpty() }?.split(Regex("\\s+")).orEmpty()
+
+private fun swiftHasExecutableTarget(root: File): Boolean {
+    val manifest = root.resolve("Package.swift")
+    if (manifest.isFile) {
+        val text = runCatching { manifest.readText() }.getOrDefault("")
+        if (text.contains(".executableTarget(") || text.contains(".executable(")) return true
+    }
+    val sources = root.resolve("Sources")
+    if (!sources.isDirectory) return false
+    return sources.walkTopDown().any { file ->
+        file.isFile && (file.name == "main.swift" ||
+                (file.extension.equals("swift", ignoreCase = true) &&
+                        runCatching { file.readText().contains("@main") }.getOrDefault(false)))
+    }
+}
+
+private class SwiftLspServerProvider(
+    private val processes: ToolProcessService,
+    private val context: PluginContext,
+    private val logger: PluginLogger,
+    private val query: String
+) : LspServerProvider {
+    override val id = "org.cosmicide.plugins.swift.lsp"
+    override val displayName = "Swift language support"
+    override val description = "Swift code intelligence powered by sourcekit-lsp"
+    override val priority = 350
+
+    override fun supports(request: LspServerRequest): Boolean =
+        context.settings.getBoolean("enableLsp", true) &&
+                request.extension.equals("swift", ignoreCase = true)
+
+    override fun createDefinition(request: LspServerRequest): LspServerDefinition =
+        LspServerDefinition(
+            id = id,
+            fileExtensions = setOf("swift"),
+            displayName = "sourcekit-lsp",
+            connectionFactory = { req -> SwiftLspConnection(processes, req, logger) },
+            treeSitterHighlightQueries = mapOf("swift" to query),
+            initializationTimeoutMillis = 120_000
+        )
+}
+
+private class SwiftLspConnection(
+    private val processes: ToolProcessService,
+    private val request: LspServerRequest,
+    private val logger: PluginLogger
+) : LspServerConnection {
+    @Volatile
+    private var process: Process? = null
+
+    @Synchronized
+    override fun start() {
+        check(process == null) { "sourcekit-lsp connection has already started" }
+        process = processes.start(
+            CommandRequest(
+                command = "sourcekit-lsp",
+                workingDirectory = request.project.root
+            ),
+            redirectErrorStream = false
+        ).also { started ->
+            Thread {
+                runCatching { started.errorStream.bufferedReader().useLines { it.forEach(logger::debug) } }
+            }.apply {
+                name = "SourceKit-LSP-Stderr"
+                isDaemon = true
+                start()
+            }
+            logger.info("sourcekit-lsp started for ${request.project.name}")
+        }
+    }
+
+    override val outputStream: OutputStream
+        get() = checkNotNull(process) { "sourcekit-lsp has not started" }.outputStream
+
+    override val inputStream: InputStream
+        get() = checkNotNull(process) { "sourcekit-lsp has not started" }.inputStream
+
+    override val isClosed: Boolean
+        get() = process?.isAlive != true
+
+    @Synchronized
+    override fun close() {
+        val running = process ?: return
+        process = null
+        runCatching { running.outputStream.close() }
+        runCatching { running.inputStream.close() }
+        runCatching { running.errorStream.close() }
+        if (running.isAlive) {
+            val exited = runCatching { running.waitFor(3, TimeUnit.SECONDS) }.getOrDefault(false)
+            if (!exited && running.isAlive) {
+                running.destroy()
+                if (runCatching { !running.waitFor(2, TimeUnit.SECONDS) }.getOrDefault(true) && running.isAlive) {
+                    running.destroyForcibly()
+                }
+            }
+        }
+    }
+}
 
 private class SwiftFormatProvider(
     private val commands: CommandExecutionService,
@@ -491,90 +677,131 @@ private class SwiftFormatProvider(
     override val displayName = "swift-format"
     override val priority = 300
 
+    private val availabilityCache = ConcurrentHashMap<String, Pair<Long, Boolean>>()
+
     override fun supports(request: EditorFormatterRequest): Boolean =
-        request.file.extension.equals("swift", ignoreCase = true)
+        context.settings.getBoolean("enableFormatter", true) &&
+                request.file.extension.equals("swift", ignoreCase = true)
 
     override fun format(request: EditorFormatterRequest): EditorFormatterResult = runBlocking {
         formatAsync(request)
     }
 
     override suspend fun formatAsync(request: EditorFormatterRequest): EditorFormatterResult {
+        if (!context.settings.getBoolean("enableFormatter", true)) {
+            return EditorFormatterResult(request.text)
+        }
         val workDir = request.project?.root ?: request.file.parentFile ?: File("/")
-        if (!commands.isCommandAvailable("swift-format", workDir)) return EditorFormatterResult(
-            request.text
-        )
+        val key = runCatching { workDir.canonicalFile.path }.getOrDefault(workDir.absolutePath)
+        val now = System.currentTimeMillis()
+        val available = availabilityCache[key]?.takeIf { now - it.first < 30_000L }?.second
+            ?: commands.isCommandAvailable("swift-format", workDir).also {
+                availabilityCache[key] = now to it
+            }
+        if (!available) return EditorFormatterResult(request.text)
+
         val tempFile = context.storage.resolveCache("swiftfmt-${System.nanoTime()}.swift")
-        return try {
-            tempFile.parentFile?.mkdirs()
-            tempFile.writeText(request.text)
-            val res = commands.execute(
-                CommandRequest(
-                    "swift-format",
-                    listOf("format", "--in-place", tempFile.absolutePath),
-                    workDir
+        return withContext(Dispatchers.IO) {
+            try {
+                tempFile.parentFile?.mkdirs()
+                tempFile.writeText(request.text)
+                val res = commands.execute(
+                    CommandRequest(
+                        "swift-format",
+                        listOf("format", "--in-place", tempFile.absolutePath),
+                        workDir
+                    )
                 )
-            )
-            if (res.successful) EditorFormatterResult(tempFile.readText()) else EditorFormatterResult(
-                request.text
-            )
-        } finally {
-            runCatching { tempFile.delete() }
+                if (res.successful) EditorFormatterResult(tempFile.readText()) else EditorFormatterResult(
+                    request.text
+                )
+            } finally {
+                runCatching { tempFile.delete() }
+            }
         }
     }
 }
 
-private object SwiftProjectTaskProvider : ProjectTaskProvider {
+private class SwiftProjectTaskProvider(
+    private val context: PluginContext
+) : ProjectTaskProvider {
     override val id = "org.cosmicide.plugins.swift.tasks"
     override val displayName = "Swift Package Tasks"
 
     override fun supports(project: Project): Boolean =
         SwiftProjectTypeProvider.supports(project.root)
 
-    override suspend fun tasks(project: Project): List<ProjectTask> = listOf(
-        ProjectTask(
-            "$id.build",
-            "swift build",
-            "swift build",
-            "Build Swift package (debug)",
-            "Build"
-        ),
-        ProjectTask(
-            "$id.buildRelease",
-            "swift build -c release",
-            "swift build -c release",
-            "Build Swift package (release)",
-            "Build"
-        ),
-        ProjectTask("$id.run", "swift run", "swift run", "Build and run Swift executable", "Run"),
-        ProjectTask(
-            "$id.test",
-            "swift test",
-            "swift test",
-            "Run Swift package tests",
-            "Verification"
-        ),
-        ProjectTask(
-            "$id.resolve",
-            "swift package resolve",
-            "swift package resolve",
-            "Resolve package dependencies",
-            "Dependencies"
-        ),
-        ProjectTask(
-            "$id.update",
-            "swift package update",
-            "swift package update",
-            "Update package dependencies",
-            "Dependencies"
-        ),
-        ProjectTask(
-            "$id.clean",
-            "swift package clean",
-            "swift package clean",
-            "Clean build artifacts",
-            "Lifecycle"
+    override suspend fun tasks(project: Project): List<ProjectTask> = buildList {
+        val flags = swiftBuildFlagsString(context)
+        add(
+            ProjectTask(
+                "$id.build",
+                "swift build",
+                "swift build$flags",
+                "Build Swift package",
+                "Build"
+            )
         )
-    )
+        add(
+            ProjectTask(
+                "$id.buildRelease",
+                "swift build -c release",
+                "swift build -c release",
+                "Build Swift package (release)",
+                "Build"
+            )
+        )
+        if (swiftHasExecutableTarget(project.root)) {
+            add(ProjectTask("$id.run", "swift run", "swift run$flags", "Build and run Swift executable", "Run"))
+        }
+        add(
+            ProjectTask(
+                "$id.test",
+                "swift test",
+                "swift test",
+                "Run Swift package tests",
+                "Verification"
+            )
+        )
+        add(
+            ProjectTask(
+                "$id.resolve",
+                "swift package resolve",
+                "swift package resolve",
+                "Resolve package dependencies",
+                "Dependencies"
+            )
+        )
+        add(
+            ProjectTask(
+                "$id.update",
+                "swift package update",
+                "swift package update",
+                "Update package dependencies",
+                "Dependencies"
+            )
+        )
+        add(
+            ProjectTask(
+                "$id.clean",
+                "swift package clean",
+                "swift package clean",
+                "Clean build artifacts",
+                "Lifecycle"
+            )
+        )
+    }
+}
+
+private object SwiftTreeSitterNative {
+    private const val LIBRARY = "swift_treesitter"
+
+    init {
+        System.loadLibrary(LIBRARY)
+    }
+
+    @JvmStatic
+    external fun languagePointer(): Long
 }
 
 private class SwiftProjectActionProvider(

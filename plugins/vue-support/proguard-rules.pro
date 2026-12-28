@@ -3,4 +3,6 @@
     public *;
 }
 
--dontwarn kotlinx.serialization.**
+-keep class org.cosmicide.plugins.vue.VueTreeSitterNative {
+    public *;
+}

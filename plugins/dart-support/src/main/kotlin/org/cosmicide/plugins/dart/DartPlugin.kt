@@ -1,7 +1,9 @@
 package org.cosmicide.plugins.dart
 
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.cosmicide.command.IdeCommand
 import org.cosmicide.command.registerCommands
 import org.cosmicide.core.editor.completion.CompletionItem
@@ -21,7 +23,6 @@ import org.cosmicide.editor.LspServerDefinition
 import org.cosmicide.editor.LspServerProvider
 import org.cosmicide.editor.LspServerRequest
 import org.cosmicide.editor.TreeSitterGrammarProvider
-import org.cosmicide.editor.registerTextMateGrammar
 import org.cosmicide.editor.registerTreeSitterGrammar
 import org.cosmicide.plugin.api.CosmicPlugin
 import org.cosmicide.plugin.api.ExtensionPoint
@@ -102,13 +103,6 @@ class DartPlugin : CosmicPlugin by plugin(
             priority = 350,
             "dart"
         )
-        context.registerTextMateGrammar(
-            id = "org.cosmicide.plugins.dart.textmate",
-            displayName = "Dart syntax highlighting",
-            grammarJson = DartTextMateGrammar.json,
-            priority = 350,
-            "dart"
-        )
         context.register(
             point = EditorExtensionPoints.LSP_SERVER_PROVIDER,
             extension = DartServerProvider(processService, context, context.logger),
@@ -145,6 +139,9 @@ class DartPlugin : CosmicPlugin by plugin(
             priority = 350
         )
         context.events.emit("dap.adapter.register", dartDapDescriptor)
+        context.registerDisposable {
+            context.events.emit("dap.adapter.unregister", mapOf("id" to dartDapDescriptor["id"]))
+        }
         context.register(
             point = ProjectExtensionPoints.TYPE_PROVIDER,
             extension = DartProjectTypeProvider,
@@ -181,6 +178,22 @@ class DartPlugin : CosmicPlugin by plugin(
             description = "Configure Dart Analysis Server hints and dart format line length"
         ) {
             section("Analyzer & Formatting") {
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "enableLsp",
+                        title = "Enable Dart Analysis Server",
+                        summary = "Use dart language-server for completions, diagnostics, and navigation",
+                        defaultValue = true
+                    )
+                )
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "enableFormatter",
+                        title = "Enable dart format",
+                        summary = "Format Dart source files using dart format",
+                        defaultValue = true
+                    )
+                )
                 add(
                     PluginSettingSpec.IntSlider(
                         key = "formatLineLength",
@@ -318,9 +331,9 @@ class DartPlugin : CosmicPlugin by plugin(
                 ),
                 dartCommand(
                     "org.cosmicide.plugins.dart.cmd.build",
-                    "Dart: Build",
-                    "Build the Dart project",
-                    listOf("build")
+                    "Dart: Compile Executable",
+                    "Compile Dart executable with dart compile exe",
+                    dartBuildArgs(project.root)
                 ),
                 dartCommand(
                     "org.cosmicide.plugins.dart.cmd.analyze",
@@ -496,12 +509,13 @@ private object DartProjectCommandProvider : ProjectCommandProvider {
                     kind = ProjectCommandKind.OTHER
                 )
             )
+            val buildArgs = dartBuildArgs(project.root)
             add(
                 ProjectCommand(
                     id = "$id.build",
-                    label = "dart build",
-                    command = "dart build",
-                    description = "Build the project",
+                    label = "dart ${buildArgs.joinToString(" ")}",
+                    command = "dart ${buildArgs.joinToString(" ")}",
+                    description = "Compile Dart executable",
                     kind = ProjectCommandKind.BUILD
                 )
             )
@@ -561,7 +575,8 @@ private class DartServerProvider(
     override val priority = 350
 
     override fun supports(request: LspServerRequest): Boolean {
-        return request.extension.equals("dart", ignoreCase = true)
+        return context.settings.getBoolean("enableLsp", true) &&
+            request.extension.equals("dart", ignoreCase = true)
     }
 
     override fun createDefinition(
@@ -576,8 +591,24 @@ private class DartServerProvider(
             },
             treeSitterHighlightQuery = DartTreeSitterGrammarProvider.highlightQuery,
             enableInlayHints = context.settings.getBoolean("enableInlayHints", true),
-            enableSignatureHelp = context.settings.getBoolean("enableSignatureHelp", true)
+            enableSignatureHelp = context.settings.getBoolean("enableSignatureHelp", true),
+            initializationTimeoutMillis = 120_000
         )
+    }
+}
+
+private fun dartBuildArgs(root: File): List<String> {
+    val pkgName = dartPubspecName(root) ?: root.name
+    val binDir = root.resolve("bin")
+    val preferred = listOf("$pkgName.dart", "main.dart")
+        .map(binDir::resolve)
+        .firstOrNull { it.isFile }
+        ?: binDir.listFiles().orEmpty().firstOrNull { it.isFile && it.extension.equals("dart", ignoreCase = true) }
+    return if (preferred != null) {
+        val rel = preferred.relativeTo(root).path
+        listOf("compile", "exe", rel)
+    } else {
+        listOf("build", "cli")
     }
 }
 
@@ -596,37 +627,53 @@ private class DartFormatterProvider(
     override val displayName = "dart format"
     override val priority = 300
 
+    @Volatile
+    private var cachedDartAvailable: Boolean? = null
+
+    @Volatile
+    private var dartCheckedAtMs: Long = 0L
+
     override fun supports(request: EditorFormatterRequest): Boolean =
-        request.file.extension.equals("dart", ignoreCase = true)
+        context.settings.getBoolean("enableFormatter", true) &&
+            request.file.extension.equals("dart", ignoreCase = true)
 
     override fun format(request: EditorFormatterRequest): EditorFormatterResult = runBlocking {
         formatAsync(request)
     }
 
+    private suspend fun isDartAvailable(workDir: File): Boolean {
+        val now = System.currentTimeMillis()
+        cachedDartAvailable?.let { cached ->
+            if (now - dartCheckedAtMs < 30_000L) return cached
+        }
+        return commands.isCommandAvailable("dart", workDir).also { available ->
+            cachedDartAvailable = available
+            dartCheckedAtMs = System.currentTimeMillis()
+        }
+    }
+
     override suspend fun formatAsync(request: EditorFormatterRequest): EditorFormatterResult {
         val workDir = request.project?.root ?: request.file.parentFile ?: File("/")
-        if (!commands.isCommandAvailable(
-                "dart",
-                workDir
-            )
-        ) return EditorFormatterResult(request.text)
+        if (!isDartAvailable(workDir)) return EditorFormatterResult(request.text)
         val lineLen = context.settings.getInt("formatLineLength", 80)
-        val tempFile = context.storage.resolveCache("dartfmt-${System.nanoTime()}.dart")
-        return try {
-            tempFile.parentFile?.mkdirs()
-            tempFile.writeText(request.text)
-            val res = commands.execute(
-                CommandRequest(
-                    "dart",
-                    listOf("format", "-l", lineLen.toString(), tempFile.absolutePath),
-                    workDir
+        return withContext(Dispatchers.IO) {
+            val tempFile = context.storage.resolveCache("dartfmt-${System.nanoTime()}.dart")
+            try {
+                tempFile.parentFile?.mkdirs()
+                tempFile.writeText(request.text)
+                val res = commands.execute(
+                    CommandRequest(
+                        "dart",
+                        listOf("format", "-l", lineLen.toString(), tempFile.absolutePath),
+                        workDir
+                    )
                 )
-            )
-            if (res.successful) EditorFormatterResult(tempFile.readText()) else EditorFormatterResult(
-                request.text
-            )
-        } finally {
-            runCatching { tempFile.delete() }
+                if (res.successful) EditorFormatterResult(tempFile.readText()) else EditorFormatterResult(
+                    request.text
+                )
+            } finally {
+                runCatching { tempFile.delete() }
+            }
         }
     }
 }
@@ -781,17 +828,6 @@ private object PubspecCompletionProvider : CompletionProvider {
     }
 }
 
-private object DartTextMateGrammar {
-    private const val RESOURCE = "textmate/dart.tmLanguage.json"
-
-    val json: String by lazy {
-        val stream = DartPlugin::class.java.classLoader?.getResourceAsStream(RESOURCE)
-            ?: DartPlugin::class.java.getResourceAsStream("/$RESOURCE")
-            ?: error("Bundled Dart grammar not found: $RESOURCE")
-        stream.bufferedReader().use { it.readText() }.removePrefix("\uFEFF")
-    }
-}
-
 private object DartTreeSitterNative {
     private const val LIBRARY = "dart_treesitter"
 
@@ -837,8 +873,23 @@ private class DartServerConnection(
                 environment = mapOf("COSMIC_PROJECT_ROOT" to request.project.root.absolutePath)
             ),
             redirectErrorStream = false
-        ).also {
+        ).also { started ->
+            drainStderr(started.errorStream)
             logger.info("Dart Analysis Server started for ${request.project.name}")
+        }
+    }
+
+    private fun drainStderr(stderr: InputStream) {
+        Thread {
+            runCatching {
+                stderr.bufferedReader().useLines { lines ->
+                    lines.forEach(logger::debug)
+                }
+            }
+        }.apply {
+            name = "Dart-LSP-Stderr"
+            isDaemon = true
+            start()
         }
     }
 

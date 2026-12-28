@@ -11,8 +11,13 @@ internal object PythonDapBridge {
     fun ensureScript(dir: File): File {
         dir.mkdirs()
         val scriptFile = File(dir, "cosmic_python_bdb_dap.py")
-        scriptFile.writeText(SCRIPT_SOURCE)
-        scriptFile.setExecutable(true)
+        val existing = if (scriptFile.isFile) runCatching { scriptFile.readText() }.getOrNull() else null
+        if (existing != SCRIPT_SOURCE) {
+            scriptFile.writeText(SCRIPT_SOURCE)
+            scriptFile.setExecutable(true)
+        } else if (!scriptFile.canExecute()) {
+            scriptFile.setExecutable(true)
+        }
         return scriptFile
     }
 

@@ -1,8 +1,13 @@
 package org.cosmicide.plugins.flutter
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 import org.cosmicide.command.IdeCommand
 import org.cosmicide.command.registerCommands
 import org.cosmicide.core.editor.completion.CompletionItem
@@ -85,22 +90,22 @@ class FlutterPlugin : CosmicPlugin by plugin(
         )
         context.register(
             point = ProjectExtensionPoints.COMMAND_PROVIDER,
-            extension = FlutterProjectCommandProvider,
+            extension = FlutterProjectCommandProvider(context),
             priority = 360
         )
         context.register(
             point = ProjectExtensionPoints.RUN_CONFIGURATION_PROVIDER,
-            extension = FlutterRunConfigurationProvider,
+            extension = FlutterRunConfigurationProvider(context),
             priority = 360
         )
         context.register(
             point = ProjectExtensionPoints.TASK_PROVIDER,
-            extension = FlutterProjectTaskProvider,
+            extension = FlutterProjectTaskProvider(context),
             priority = 360
         )
         context.register(
             point = ProjectExtensionPoints.ACTION_PROVIDER,
-            extension = FlutterProjectActionProvider(commandService),
+            extension = FlutterProjectActionProvider(commandService, context),
             priority = 360
         )
         context.register(
@@ -141,6 +146,24 @@ class FlutterPlugin : CosmicPlugin by plugin(
                         title = "Verbose Flutter logs (-v)",
                         summary = "Include verbose diagnostic logs during Flutter builds",
                         defaultValue = false
+                    )
+                )
+                add(
+                    PluginSettingSpec.Text(
+                        key = "targetDevice",
+                        title = "Default target device (-d)",
+                        summary = "Optional device id passed to flutter run (e.g. linux, chrome, emulator-5554)",
+                        defaultValue = "",
+                        placeholder = "auto"
+                    )
+                )
+                add(
+                    PluginSettingSpec.Text(
+                        key = "flavor",
+                        title = "Default build flavor (--flavor)",
+                        summary = "Optional product flavor passed to flutter run and build commands",
+                        defaultValue = "",
+                        placeholder = "dev"
                     )
                 )
             }
@@ -197,26 +220,40 @@ class FlutterPlugin : CosmicPlugin by plugin(
                                 title = picked.label,
                                 workingDirectory = project.root,
                                 command = "flutter",
-                                arguments = picked.id.split(' ')
+                                arguments = picked.id.split(' ') +
+                                    if (context.settings.getBoolean("verboseLogs", false)) listOf("-v") else emptyList()
                             )
                         }
                     }
                 )
             }
         }
+        val pubGetJobs = ConcurrentHashMap<String, Job>()
+        val pubGetMutexes = ConcurrentHashMap<String, Mutex>()
         context.launch {
             context.events.observe<WorkspaceEvent.DocumentSaved>().collect { event ->
                 if (event.file.name == "pubspec.yaml" &&
                     FlutterProjectTypeProvider.supports(event.project.root) &&
                     context.settings.getBoolean("autoPubGet", true)
                 ) {
-                    val res = commandService.execute(
-                        CommandRequest("flutter", listOf("pub", "get"), event.project.root)
-                    )
-                    context.services.get(IdeServices.USER_INTERACTION)?.notify(
-                        message = if (res.successful) "flutter pub get completed" else "flutter pub get failed",
-                        severity = if (res.successful) NotificationSeverity.SUCCESS else NotificationSeverity.WARNING
-                    )
+                    val key = event.project.root.absolutePath
+                    pubGetJobs[key]?.cancel()
+                    pubGetJobs[key] = context.launch {
+                        delay(1_500L)
+                        val mutex = pubGetMutexes.getOrPut(key) { Mutex() }
+                        mutex.withLock {
+                            val args = mutableListOf("pub", "get").apply {
+                                if (context.settings.getBoolean("verboseLogs", false)) add("-v")
+                            }
+                            val res = commandService.execute(
+                                CommandRequest("flutter", args, event.project.root)
+                            )
+                            context.services.get(IdeServices.USER_INTERACTION)?.notify(
+                                message = if (res.successful) "flutter pub get completed" else "flutter pub get failed",
+                                severity = if (res.successful) NotificationSeverity.SUCCESS else NotificationSeverity.WARNING
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -269,7 +306,7 @@ class FlutterPlugin : CosmicPlugin by plugin(
                             "org.cosmicide.plugins.flutter.cmd.pubGet",
                             "Flutter: Pub Get",
                             "Get Flutter package dependencies",
-                            listOf("pub", "get")
+                            flutterConfiguredArgs(context, listOf("pub", "get"))
                         )
                     )
                     add(
@@ -277,7 +314,7 @@ class FlutterPlugin : CosmicPlugin by plugin(
                             "org.cosmicide.plugins.flutter.cmd.run",
                             "Flutter: Run",
                             "Run the Flutter app",
-                            listOf("run")
+                            flutterConfiguredArgs(context, listOf("run"), includeMode = true, includeDevice = true, includeFlavor = true)
                         )
                     )
                     add(
@@ -285,7 +322,7 @@ class FlutterPlugin : CosmicPlugin by plugin(
                             "org.cosmicide.plugins.flutter.cmd.buildApk",
                             "Flutter: Build APK",
                             "Build an Android APK",
-                            listOf("build", "apk")
+                            flutterConfiguredArgs(context, listOf("build", "apk"), includeMode = true, includeFlavor = true)
                         )
                     )
                     add(
@@ -293,7 +330,7 @@ class FlutterPlugin : CosmicPlugin by plugin(
                             "org.cosmicide.plugins.flutter.cmd.test",
                             "Flutter: Test",
                             "Run Flutter tests",
-                            listOf("test")
+                            flutterConfiguredArgs(context, listOf("test"))
                         )
                     )
                     add(
@@ -301,7 +338,7 @@ class FlutterPlugin : CosmicPlugin by plugin(
                             "org.cosmicide.plugins.flutter.cmd.clean",
                             "Flutter: Clean",
                             "Clean Flutter build artifacts",
-                            listOf("clean")
+                            flutterConfiguredArgs(context, listOf("clean"))
                         )
                     )
                     add(
@@ -309,7 +346,7 @@ class FlutterPlugin : CosmicPlugin by plugin(
                             "org.cosmicide.plugins.flutter.cmd.analyze",
                             "Flutter: Analyze",
                             "Analyze Flutter project code",
-                            listOf("analyze")
+                            flutterConfiguredArgs(context, listOf("analyze"))
                         )
                     )
                 }
@@ -318,7 +355,7 @@ class FlutterPlugin : CosmicPlugin by plugin(
                         "org.cosmicide.plugins.flutter.cmd.doctor",
                         "Flutter: Doctor",
                         "Inspect Flutter toolchain status",
-                        listOf("doctor"),
+                        flutterConfiguredArgs(context, listOf("doctor")),
                         requiresProject = false
                     )
                 )
@@ -337,12 +374,22 @@ class FlutterPlugin : CosmicPlugin by plugin(
             withContext(Dispatchers.IO) {
                 runCatching {
                     val syncFlutterScript = """
-                        if [ -d "${'$'}HOME/development/flutter" ]; then
+                        DETECTED_ROOT="${'$'}{FLUTTER_ROOT:-}"
+                        if [ -z "${'$'}DETECTED_ROOT" ] || [ ! -d "${'$'}DETECTED_ROOT" ]; then
+                            if [ -d "/opt/flutter" ]; then
+                                DETECTED_ROOT="/opt/flutter"
+                            elif [ -d "${'$'}HOME/development/flutter" ]; then
+                                DETECTED_ROOT="${'$'}HOME/development/flutter"
+                            fi
+                        fi
+                        if [ -n "${'$'}DETECTED_ROOT" ] && [ -d "${'$'}DETECTED_ROOT" ]; then
+                            export FLUTTER_ROOT="${'$'}DETECTED_ROOT"
+                            export PATH="${'$'}FLUTTER_ROOT/bin:${'$'}PATH"
                             for rc in "${'$'}HOME/.bashrc" "${'$'}HOME/.profile" "${'$'}HOME/.bash_profile"; do
                                 touch "${'$'}rc"
                                 if ! grep -q "FLUTTER_ROOT" "${'$'}rc" 2>/dev/null; then
-                                    echo 'export FLUTTER_ROOT=${'$'}HOME/development/flutter' >> "${'$'}rc"
-                                    echo 'export PATH=${'$'}FLUTTER_ROOT/bin:${'$'}PATH' >> "${'$'}rc"
+                                    echo "export FLUTTER_ROOT=\"${'$'}DETECTED_ROOT\"" >> "${'$'}rc"
+                                    echo 'export PATH="${'$'}FLUTTER_ROOT/bin:${'$'}PATH"' >> "${'$'}rc"
                                 fi
                             done
                         fi
@@ -498,7 +545,57 @@ private class FlutterProjectCreationProvider(
     }
 }
 
-private object FlutterProjectCommandProvider : ProjectCommandProvider {
+private fun flutterConfiguredArgs(
+    context: PluginContext,
+    baseArgs: List<String>,
+    includeMode: Boolean = false,
+    includeDevice: Boolean = false,
+    includeFlavor: Boolean = false
+): List<String> = buildList {
+    addAll(baseArgs)
+    if (includeMode) {
+        val mode = context.settings.getString("buildMode", "debug").trim()
+        if (mode in setOf("debug", "profile", "release")) add("--$mode")
+    }
+    if (includeDevice) {
+        val device = context.settings.getString("targetDevice", "").trim()
+        if (device.isNotEmpty() && !device.equals("auto", ignoreCase = true)) {
+            add("-d")
+            add(device)
+        }
+    }
+    if (includeFlavor) {
+        val flavor = context.settings.getString("flavor", "").trim()
+        if (flavor.isNotEmpty()) {
+            add("--flavor")
+            add(flavor)
+        }
+    }
+    if (context.settings.getBoolean("verboseLogs", false)) {
+        add("-v")
+    }
+}
+
+private fun flutterShellCommand(
+    context: PluginContext,
+    baseArgs: List<String>,
+    includeMode: Boolean = false,
+    includeDevice: Boolean = false,
+    includeFlavor: Boolean = false
+): String = (listOf("flutter") + flutterConfiguredArgs(
+    context,
+    baseArgs,
+    includeMode = includeMode,
+    includeDevice = includeDevice,
+    includeFlavor = includeFlavor
+)).joinToString(" ") { arg ->
+    if (arg.all { it.isLetterOrDigit() || it in "-._/:=" }) arg
+    else "'${arg.replace("'", "'\"'\"'")}'"
+}
+
+private class FlutterProjectCommandProvider(
+    private val context: PluginContext
+) : ProjectCommandProvider {
     override val id = "org.cosmicide.plugins.flutter.commands"
     override val displayName = "Flutter commands"
     override val description = "flutter pub get, run, build, test, clean, and doctor commands"
@@ -507,83 +604,108 @@ private object FlutterProjectCommandProvider : ProjectCommandProvider {
         if (!FlutterProjectTypeProvider.supports(project.root)) return emptyList()
 
         return buildList {
+            val pubGetCmd = flutterShellCommand(context, listOf("pub", "get"))
             add(
                 ProjectCommand(
                     id = "$id.pubget",
                     label = "flutter pub get",
-                    command = "flutter pub get",
+                    command = pubGetCmd,
                     description = "Get dependencies",
                     kind = ProjectCommandKind.SYNC
                 )
             )
+            val pubUpgradeCmd = flutterShellCommand(context, listOf("pub", "upgrade"))
             add(
                 ProjectCommand(
                     id = "$id.pubupgrade",
                     label = "flutter pub upgrade",
-                    command = "flutter pub upgrade",
+                    command = pubUpgradeCmd,
                     description = "Upgrade dependencies",
                     kind = ProjectCommandKind.SYNC
                 )
             )
+            val runCmd = flutterShellCommand(
+                context,
+                listOf("run"),
+                includeMode = true,
+                includeDevice = true,
+                includeFlavor = true
+            )
             add(
                 ProjectCommand(
                     id = "$id.run",
-                    label = "flutter run",
-                    command = "flutter run",
+                    label = runCmd,
+                    command = runCmd,
                     description = "Run the app",
                     kind = ProjectCommandKind.RUN
                 )
             )
+            val buildApkCmd = flutterShellCommand(
+                context,
+                listOf("build", "apk"),
+                includeMode = true,
+                includeFlavor = true
+            )
             add(
                 ProjectCommand(
                     id = "$id.buildApk",
-                    label = "flutter build apk",
-                    command = "flutter build apk",
+                    label = buildApkCmd,
+                    command = buildApkCmd,
                     description = "Build APK",
                     kind = ProjectCommandKind.BUILD
                 )
             )
+            val buildAabCmd = flutterShellCommand(
+                context,
+                listOf("build", "appbundle"),
+                includeMode = true,
+                includeFlavor = true
+            )
             add(
                 ProjectCommand(
                     id = "$id.buildAppbundle",
-                    label = "flutter build appbundle",
-                    command = "flutter build appbundle",
+                    label = buildAabCmd,
+                    command = buildAabCmd,
                     description = "Build App Bundle",
                     kind = ProjectCommandKind.BUILD
                 )
             )
+            val testCmd = flutterShellCommand(context, listOf("test"))
             add(
                 ProjectCommand(
                     id = "$id.test",
                     label = "flutter test",
-                    command = "flutter test",
+                    command = testCmd,
                     description = "Run tests",
                     kind = ProjectCommandKind.OTHER
                 )
             )
+            val cleanCmd = flutterShellCommand(context, listOf("clean"))
             add(
                 ProjectCommand(
                     id = "$id.clean",
                     label = "flutter clean",
-                    command = "flutter clean",
+                    command = cleanCmd,
                     description = "Clean build artifacts",
                     kind = ProjectCommandKind.OTHER
                 )
             )
+            val doctorCmd = flutterShellCommand(context, listOf("doctor"))
             add(
                 ProjectCommand(
                     id = "$id.doctor",
                     label = "flutter doctor",
-                    command = "flutter doctor",
+                    command = doctorCmd,
                     description = "Run Flutter doctor",
                     kind = ProjectCommandKind.OTHER
                 )
             )
+            val analyzeCmd = flutterShellCommand(context, listOf("analyze"))
             add(
                 ProjectCommand(
                     id = "$id.analyze",
                     label = "flutter analyze",
-                    command = "flutter analyze",
+                    command = analyzeCmd,
                     description = "Analyze code",
                     kind = ProjectCommandKind.OTHER
                 )
@@ -601,7 +723,9 @@ private object FlutterProjectCommandProvider : ProjectCommandProvider {
     }
 }
 
-private object FlutterRunConfigurationProvider : RunConfigurationProvider {
+private class FlutterRunConfigurationProvider(
+    private val context: PluginContext
+) : RunConfigurationProvider {
     override val id = "org.cosmicide.plugins.flutter.runConfigurations"
     override val displayName = "Flutter Run Configurations"
     override val description = "Run configuration for Flutter applications"
@@ -611,11 +735,18 @@ private object FlutterRunConfigurationProvider : RunConfigurationProvider {
 
     override suspend fun configurations(project: Project): List<RunConfiguration> {
         if (!supports(project)) return emptyList()
+        val runCmd = flutterShellCommand(
+            context,
+            listOf("run"),
+            includeMode = true,
+            includeDevice = true,
+            includeFlavor = true
+        )
         return listOf(
             RunConfiguration(
                 id = "$id.run",
                 name = "Flutter: Run",
-                command = "flutter run",
+                command = runCmd,
                 workingDirectory = project.root,
                 description = "Run the Flutter app"
             )
@@ -667,76 +798,100 @@ private fun flutterAppName(root: File): String? {
     return Regex("""(?m)^\s*name\s*:\s*([A-Za-z0-9_-]+)""").find(text)?.groupValues?.getOrNull(1)
 }
 
-private object FlutterProjectTaskProvider : ProjectTaskProvider {
+private class FlutterProjectTaskProvider(
+    private val context: PluginContext
+) : ProjectTaskProvider {
     override val id = "org.cosmicide.plugins.flutter.tasks"
     override val displayName = "Flutter Tasks"
 
     override fun supports(project: Project): Boolean =
         FlutterProjectTypeProvider.supports(project.root)
 
-    override suspend fun tasks(project: Project): List<ProjectTask> = listOf(
-        ProjectTask(
-            "$id.pubGet",
-            "flutter pub get",
-            "flutter pub get",
-            "Fetch Flutter packages",
-            "Dependencies"
-        ),
-        ProjectTask(
-            "$id.pubUpgrade",
-            "flutter pub upgrade",
-            "flutter pub upgrade",
-            "Upgrade Flutter packages",
-            "Dependencies"
-        ),
-        ProjectTask("$id.run", "flutter run", "flutter run", "Run Flutter app", "Run"),
-        ProjectTask(
-            "$id.buildApk",
-            "flutter build apk",
-            "flutter build apk",
-            "Build Android APK",
-            "Build"
-        ),
-        ProjectTask(
-            "$id.buildAab",
-            "flutter build appbundle",
-            "flutter build appbundle",
-            "Build Android App Bundle",
-            "Build"
-        ),
-        ProjectTask(
-            "$id.test",
-            "flutter test",
-            "flutter test",
-            "Run Flutter widget & unit tests",
-            "Verification"
-        ),
-        ProjectTask(
-            "$id.analyze",
-            "flutter analyze",
-            "flutter analyze",
-            "Analyze Dart/Flutter code",
-            "Verification"
-        ),
-        ProjectTask(
-            "$id.clean",
-            "flutter clean",
-            "flutter clean",
-            "Clean Flutter build outputs",
-            "Lifecycle"
-        ),
-        ProjectTask(
-            "$id.doctor",
-            "flutter doctor",
-            "flutter doctor",
-            "Inspect toolchain status",
-            "Diagnostics"
+    override suspend fun tasks(project: Project): List<ProjectTask> {
+        val runCmd = flutterShellCommand(
+            context,
+            listOf("run"),
+            includeMode = true,
+            includeDevice = true,
+            includeFlavor = true
         )
-    )
+        val buildApkCmd = flutterShellCommand(
+            context,
+            listOf("build", "apk"),
+            includeMode = true,
+            includeFlavor = true
+        )
+        val buildAabCmd = flutterShellCommand(
+            context,
+            listOf("build", "appbundle"),
+            includeMode = true,
+            includeFlavor = true
+        )
+        return listOf(
+            ProjectTask(
+                "$id.pubGet",
+                "flutter pub get",
+                flutterShellCommand(context, listOf("pub", "get")),
+                "Fetch Flutter packages",
+                "Dependencies"
+            ),
+            ProjectTask(
+                "$id.pubUpgrade",
+                "flutter pub upgrade",
+                flutterShellCommand(context, listOf("pub", "upgrade")),
+                "Upgrade Flutter packages",
+                "Dependencies"
+            ),
+            ProjectTask("$id.run", runCmd, runCmd, "Run Flutter app", "Run"),
+            ProjectTask(
+                "$id.buildApk",
+                buildApkCmd,
+                buildApkCmd,
+                "Build Android APK",
+                "Build"
+            ),
+            ProjectTask(
+                "$id.buildAab",
+                buildAabCmd,
+                buildAabCmd,
+                "Build Android App Bundle",
+                "Build"
+            ),
+            ProjectTask(
+                "$id.test",
+                "flutter test",
+                flutterShellCommand(context, listOf("test")),
+                "Run Flutter widget & unit tests",
+                "Verification"
+            ),
+            ProjectTask(
+                "$id.analyze",
+                "flutter analyze",
+                flutterShellCommand(context, listOf("analyze")),
+                "Analyze Dart/Flutter code",
+                "Verification"
+            ),
+            ProjectTask(
+                "$id.clean",
+                "flutter clean",
+                flutterShellCommand(context, listOf("clean")),
+                "Clean Flutter build outputs",
+                "Lifecycle"
+            ),
+            ProjectTask(
+                "$id.doctor",
+                "flutter doctor",
+                flutterShellCommand(context, listOf("doctor")),
+                "Inspect toolchain status",
+                "Diagnostics"
+            )
+        )
+    }
 }
 
 private class FlutterProjectActionProvider(
-    private val commands: CommandExecutionService
+    private val commands: CommandExecutionService,
+    private val context: PluginContext
 ) : ProjectActionProvider {
     override val id = "org.cosmicide.plugins.flutter.actions"
     override val displayName = "Flutter Actions"
@@ -754,12 +909,13 @@ private class FlutterProjectActionProvider(
         request: ProjectActionRequest,
         reporter: OperationReporter
     ): ProjectActionResult {
-        val args = when (request.actionId) {
+        val baseArgs = when (request.actionId) {
             "pubGet" -> listOf("pub", "get")
             "clean" -> listOf("clean")
             "doctor" -> listOf("doctor")
             else -> error("Unsupported Flutter action: ${request.actionId}")
         }
+        val args = flutterConfiguredArgs(context, baseArgs)
         val res = commands.execute(CommandRequest("flutter", args, request.project.root)) { chunk ->
             reporter.report(OperationUpdate(chunk, kind = OperationMessageKind.OUTPUT))
         }

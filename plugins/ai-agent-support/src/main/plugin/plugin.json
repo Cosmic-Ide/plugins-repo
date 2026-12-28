@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "id": "org.cosmicide.plugins.ai",
+  "name": "AI Coding Agent (BYOK & ACP)",
+  "version": "1.0.0",
+  "entryClass": "org.cosmicide.plugins.ai.AIAgentPlugin",
+  "description": "Bring-Your-Own-Key (BYOK) AI coding assistant and external CLI agent runner (Antigravity, Claude Code, Gemini CLI, Codex, OpenCode) via ACP with full MCP tool integration.",
+  "detailedDescription": "## AI Coding Agent (BYOK & ACP)\n\nUse your own API keys or run external CLI coding agents directly inside Cosmic IDE with full access to your workspace, editor selection, LSP diagnostics, diff approval, and connected MCP servers.\n\n### Features\n\n- **BYOK Chat & Agent Mode**: Connect directly to OpenAI, Anthropic, Google Gemini, OpenRouter, Ollama, or any OpenAI-compatible endpoint with streaming responses and tool calling\n- **External CLI Agents via ACP**: Launch and stream Antigravity (`agy acp`), Claude Code, Gemini CLI, Codex, or OpenCode using the Agent Client Protocol (ACP), automatically wired to Cosmic IDE's built-in MCP server and your external MCP servers\n- **IDE & MCP Tools**: Read/search project files, inspect diagnostics and active selections, run commands with confirmation, propose edits with interactive diff approval, and invoke tools from any connected MCP server\n- **Editor Actions**: Right-click or select code to Explain, Fix Diagnostics, or Refactor with AI\n\n### Setup\n\nAdd your API key in **Settings > AI Coding Agent** or install a CLI agent via the plugin's setup actions.",
+  "author": "Cosmic IDE",
+  "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/ai-agent-support",
+  "classPath": [
+    "plugin.apk"
+  ],
+  "compatibility": {
+    "pluginApi": {
+      "minInclusive": "1.1.0",
+      "maxExclusive": "2.0.0"
+    },
+    "ideApi": {
+      "minInclusive": "1.1.0",
+      "maxExclusive": "2.0.0"
+    }
+  },
+  "minIdeVersion": "3.0.1",
+  "capabilities": [
+    "mcp.client",
+    "mcp.server",
+    "process.execute",
+    "terminal.open",
+    "ui.screen",
+    "ui.settings",
+    "editor.action",
+    "commands.register",
+    "workspace.read",
+    "workspace.write"
+  ]
+}

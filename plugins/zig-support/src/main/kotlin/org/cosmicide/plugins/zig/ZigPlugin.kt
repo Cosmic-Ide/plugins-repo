@@ -1,7 +1,9 @@
 package org.cosmicide.plugins.zig
 
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.cosmicide.command.IdeCommand
 import org.cosmicide.command.registerCommands
 import org.cosmicide.editor.EditorAction
@@ -15,7 +17,8 @@ import org.cosmicide.editor.LspServerConnection
 import org.cosmicide.editor.LspServerDefinition
 import org.cosmicide.editor.LspServerProvider
 import org.cosmicide.editor.LspServerRequest
-import org.cosmicide.editor.TreeSitterGrammarProvider
+import org.cosmicide.editor.registerTextMateGrammar
+import java.util.concurrent.ConcurrentHashMap
 import org.cosmicide.plugin.api.CosmicPlugin
 import org.cosmicide.plugin.api.ExtensionPoint
 import org.cosmicide.plugin.api.PluginContext
@@ -78,10 +81,13 @@ class ZigPlugin : CosmicPlugin by plugin(
     override fun activate(context: PluginContext) {
         val commands = context.services.require(IdeServices.COMMAND_EXECUTION)
         val processes = context.services.require(IdeServices.TOOL_PROCESS)
-        context.register(
-            point = EditorExtensionPoints.TREE_SITTER_PROVIDER,
-            extension = ZigTreeSitterGrammarProvider,
-            priority = 350
+        context.registerTextMateGrammar(
+            id = "org.cosmicide.plugins.zig.textmate",
+            displayName = "Zig TextMate highlighting",
+            grammarJson = ZigTextMateGrammar.json,
+            priority = 350,
+            "zig",
+            "zon"
         )
         context.register(
             point = EditorExtensionPoints.LSP_SERVER_PROVIDER,
@@ -119,6 +125,9 @@ class ZigPlugin : CosmicPlugin by plugin(
             priority = 350
         )
         context.events.emit("dap.adapter.register", zigDapDescriptor)
+        context.registerDisposable {
+            context.events.emit("dap.adapter.unregister", mapOf("id" to zigDapDescriptor["id"]))
+        }
         context.register(
             point = ProjectExtensionPoints.TYPE_PROVIDER,
             extension = ZigProjectTypeProvider,
@@ -131,17 +140,17 @@ class ZigPlugin : CosmicPlugin by plugin(
         )
         context.register(
             point = ProjectExtensionPoints.COMMAND_PROVIDER,
-            extension = ZigProjectCommandProvider,
+            extension = ZigProjectCommandProvider(context),
             priority = 350
         )
         context.register(
             point = ProjectExtensionPoints.RUN_CONFIGURATION_PROVIDER,
-            extension = ZigRunConfigurationProvider,
+            extension = ZigRunConfigurationProvider(context),
             priority = 350
         )
         context.register(
             point = ProjectExtensionPoints.TASK_PROVIDER,
-            extension = ZigProjectTaskProvider,
+            extension = ZigProjectTaskProvider(context),
             priority = 350
         )
         context.register(
@@ -152,7 +161,7 @@ class ZigPlugin : CosmicPlugin by plugin(
         context.registerSettingsSchema(
             id = "org.cosmicide.plugins.zig.settings",
             label = "Zig & ZLS",
-            description = "Configure Zig build optimization mode and ZLS hints"
+            description = "Configure Zig build optimization mode, formatter, and ZLS options"
         ) {
             section("Zig Build") {
                 add(
@@ -169,8 +178,33 @@ class ZigPlugin : CosmicPlugin by plugin(
                         )
                     )
                 )
+                add(
+                    PluginSettingSpec.Text(
+                        key = "extraZigArgs",
+                        title = "Extra Zig build arguments",
+                        summary = "Additional CLI arguments appended to zig build commands",
+                        defaultValue = "",
+                        placeholder = "-Dtarget=native"
+                    )
+                )
             }
-            section("ZLS") {
+            section("ZLS & Formatting") {
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "enableLsp",
+                        title = "Enable ZLS language server",
+                        summary = "Provide diagnostics, completion, and hover via ZLS",
+                        defaultValue = true
+                    )
+                )
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "enableFormatter",
+                        title = "Enable zig fmt formatting",
+                        summary = "Format Zig and ZON files using zig fmt",
+                        defaultValue = true
+                    )
+                )
                 add(
                     PluginSettingSpec.Toggle(
                         key = "enableInlayHints",
@@ -220,8 +254,8 @@ class ZigPlugin : CosmicPlugin by plugin(
                                 placeholder = "Select a Zig command…"
                             ) ?: return@launch
                             val args = when (picked.id) {
-                                "build" -> listOf("build", "-Doptimize=$opt")
-                                "run" -> listOf("build", "run", "-Doptimize=$opt")
+                                "build" -> zigBuildArgs(context)
+                                "run" -> zigBuildArgs(context, "run")
                                 "test" -> listOf("build", "test")
                                 "fmt" -> listOf("fmt", ".")
                                 else -> return@launch
@@ -272,37 +306,49 @@ class ZigPlugin : CosmicPlugin by plugin(
                     "build",
                     "Zig: Build",
                     "Build the Zig project",
-                    "zig",
-                    listOf("build")
-                ),
+                    "zig"
+                ) { zigBuildArgs(context) },
                 zigCommand(
                     context,
                     "run",
                     "Zig: Run",
                     "Build and run the Zig project",
-                    "zig",
-                    listOf("build", "run")
-                ),
+                    "zig"
+                ) { zigBuildArgs(context, "run") },
                 zigCommand(
                     context,
                     "test",
                     "Zig: Test",
                     "Run Zig project tests",
-                    "zig",
-                    listOf("build", "test")
-                ),
+                    "zig"
+                ) { listOf("build", "test") },
                 zigCommand(
                     context,
                     "clean",
                     "Zig: Clean",
                     "Remove Zig build outputs",
-                    "rm",
-                    listOf("-rf", "zig-cache", ".zig-cache", "zig-out")
-                )
+                    "rm"
+                ) { listOf("-rf", "zig-cache", ".zig-cache", "zig-out") }
             )
         }
         context.logger.info("Zig language, project, and DAP debugger support registered")
     }
+}
+
+private fun zigBuildArgs(context: PluginContext, subcommand: String? = null): List<String> = buildList {
+    add("build")
+    if (subcommand != null) add(subcommand)
+    val opt = context.settings.getString("optimizeMode", "Debug")
+    add("-Doptimize=$opt")
+    val extra = context.settings.getString("extraZigArgs", "").trim()
+    if (extra.isNotEmpty()) addAll(extra.split(Regex("\\s+")))
+}
+
+private fun zigBuildFlagsString(context: PluginContext): String {
+    val opt = context.settings.getString("optimizeMode", "Debug")
+    val extra = context.settings.getString("extraZigArgs", "").trim()
+    val extraPart = if (extra.isNotEmpty()) " $extra" else ""
+    return " -Doptimize=$opt$extraPart"
 }
 
 private fun zigCommand(
@@ -311,7 +357,7 @@ private fun zigCommand(
     title: String,
     description: String,
     executable: String,
-    args: List<String>
+    argsSupplier: () -> List<String>
 ): IdeCommand = IdeCommand(
     id = "org.cosmicide.plugins.zig.cmd.$key",
     title = title,
@@ -325,12 +371,14 @@ private fun zigCommand(
     val project = cmdContext.project ?: return@IdeCommand
     val terminal = context.services.get(IdeServices.TERMINAL)
     val ui = context.services.get(IdeServices.USER_INTERACTION)
-    if (terminal?.openTerminal(title, project.root, executable, args) != true) {
+    if (terminal?.openTerminal(title, project.root, executable, argsSupplier()) != true) {
         ui?.notify("Terminal service unavailable", NotificationSeverity.WARNING)
     }
 }
 
-private object ZigRunConfigurationProvider : RunConfigurationProvider {
+private class ZigRunConfigurationProvider(
+    private val context: PluginContext
+) : RunConfigurationProvider {
     override val id = "org.cosmicide.plugins.zig.runConfigurations"
     override val displayName = "Zig run configurations"
     override val description = "Run configurations for Zig build.zig projects"
@@ -338,11 +386,12 @@ private object ZigRunConfigurationProvider : RunConfigurationProvider {
     override fun supports(project: Project): Boolean = ZigProjectTypeProvider.supports(project.root)
 
     override suspend fun configurations(project: Project): List<RunConfiguration> {
+        val flags = zigBuildFlagsString(context)
         return listOf(
             RunConfiguration(
                 id = "org.cosmicide.plugins.zig.run.default",
                 name = "Zig Build Run",
-                command = "zig build run",
+                command = "zig build run$flags",
                 workingDirectory = project.root,
                 description = "Build and run the Zig project",
                 supportsDebug = true
@@ -427,7 +476,8 @@ private class ZlsProvider(
     override val priority = 350
 
     override fun supports(request: LspServerRequest): Boolean =
-        request.extension.lowercase() in setOf("zig", "zon")
+        context.settings.getBoolean("enableLsp", true) &&
+                request.extension.lowercase() in setOf("zig", "zon")
 
     override fun createDefinition(request: LspServerRequest): LspServerDefinition =
         LspServerDefinition(
@@ -435,7 +485,7 @@ private class ZlsProvider(
             fileExtensions = setOf("zig", "zon"),
             displayName = "ZLS",
             connectionFactory = { ZlsConnection(processes, it, logger) },
-            treeSitterHighlightQuery = ZigTreeSitterGrammarProvider.highlightQuery,
+            grammarScopeName = "source.zig",
             enableInlayHints = context.settings.getBoolean("enableInlayHints", true),
             enableSignatureHelp = true,
             initializationTimeoutMillis = 120_000
@@ -451,29 +501,44 @@ private class ZigFmtFormatterProvider(
     override val description = "Formats Zig files using zig fmt"
     override val priority = 300
 
+    private val availabilityCache = ConcurrentHashMap<String, Pair<Long, Boolean>>()
+
     override fun supports(request: EditorFormatterRequest): Boolean =
-        request.file.extension.lowercase() in setOf("zig", "zon")
+        context.settings.getBoolean("enableFormatter", true) &&
+                request.file.extension.lowercase() in setOf("zig", "zon")
 
     override fun format(request: EditorFormatterRequest): EditorFormatterResult = runBlocking {
         formatAsync(request)
     }
 
     override suspend fun formatAsync(request: EditorFormatterRequest): EditorFormatterResult {
+        if (!context.settings.getBoolean("enableFormatter", true)) {
+            return EditorFormatterResult(request.text)
+        }
         val workDir = request.project?.root ?: request.file.parentFile ?: File("/")
-        if (!commands.isCommandAvailable("zig", workDir)) return EditorFormatterResult(request.text)
+        val key = runCatching { workDir.canonicalFile.path }.getOrDefault(workDir.absolutePath)
+        val now = System.currentTimeMillis()
+        val available = availabilityCache[key]?.takeIf { now - it.first < 30_000L }?.second
+            ?: commands.isCommandAvailable("zig", workDir).also {
+                availabilityCache[key] = now to it
+            }
+        if (!available) return EditorFormatterResult(request.text)
+
         val tempFile =
             context.storage.resolveCache("zigfmt-${System.nanoTime()}.${request.file.extension}")
-        return try {
-            tempFile.parentFile?.mkdirs()
-            tempFile.writeText(request.text)
-            val res = commands.execute(
-                CommandRequest("zig", listOf("fmt", tempFile.absolutePath), workDir)
-            )
-            if (res.successful) EditorFormatterResult(tempFile.readText()) else EditorFormatterResult(
-                request.text
-            )
-        } finally {
-            runCatching { tempFile.delete() }
+        return withContext(Dispatchers.IO) {
+            try {
+                tempFile.parentFile?.mkdirs()
+                tempFile.writeText(request.text)
+                val res = commands.execute(
+                    CommandRequest("zig", listOf("fmt", tempFile.absolutePath), workDir)
+                )
+                if (res.successful) EditorFormatterResult(tempFile.readText()) else EditorFormatterResult(
+                    request.text
+                )
+            } finally {
+                runCatching { tempFile.delete() }
+            }
         }
     }
 }
@@ -505,7 +570,9 @@ private class ZigEditorActionProvider(
     }
 }
 
-private object ZigProjectTaskProvider : ProjectTaskProvider {
+private class ZigProjectTaskProvider(
+    private val context: PluginContext
+) : ProjectTaskProvider {
     override val id = "org.cosmicide.plugins.zig.tasks"
     override val displayName = "Zig Build Steps"
 
@@ -518,15 +585,16 @@ private object ZigProjectTaskProvider : ProjectTaskProvider {
             .map { it.groupValues[1] to it.groupValues[2] }
             .distinctBy { it.first }
             .toList()
+        val flags = zigBuildFlagsString(context)
 
         return buildList {
-            add(ProjectTask("$id.build", "zig build", "zig build", "Build default target", "Build"))
+            add(ProjectTask("$id.build", "zig build", "zig build$flags", "Build default target", "Build"))
             steps.forEach { (step, desc) ->
                 add(
                     ProjectTask(
                         "$id.step.$step",
                         "zig build $step",
-                        "zig build $step",
+                        "zig build $step$flags",
                         desc,
                         "Steps"
                     )
@@ -588,17 +656,13 @@ private class ZigProjectActionProvider(
     }
 }
 
-private object ZigTreeSitterGrammarProvider : TreeSitterGrammarProvider {
-    override val id = "org.cosmicide.plugins.zig.treesitter"
-    override val displayName = "Zig Tree-sitter highlighting"
-    override val languageId = "zig"
-    override val fileExtensions = listOf("zig", "zon")
-    override val highlightQuery: String by lazy {
-        ZigPlugin::class.java.classLoader?.getResourceAsStream("tree-sitter/highlights.scm")
+private object ZigTextMateGrammar {
+    val json: String by lazy {
+        ZigPlugin::class.java.classLoader?.getResourceAsStream("textmate/zig.tmLanguage.json")
             ?.bufferedReader()?.use { it.readText() }
-            ?: ZigPlugin::class.java.getResourceAsStream("/tree-sitter/highlights.scm")
+            ?: ZigPlugin::class.java.getResourceAsStream("/textmate/zig.tmLanguage.json")
                 ?.bufferedReader()?.use { it.readText() }
-            ?: error("Zig highlights.scm not found")
+            ?: error("Zig zig.tmLanguage.json not found")
     }
 }
 
@@ -687,24 +751,27 @@ private object ZigProjectTypeProvider : ProjectTypeProvider {
         projectRoot.resolve("build.zig").isFile
 }
 
-private object ZigProjectCommandProvider : ProjectCommandProvider {
+private class ZigProjectCommandProvider(
+    private val context: PluginContext
+) : ProjectCommandProvider {
     override val id = "org.cosmicide.plugins.zig.commands"
     override val displayName = "Zig commands"
     override val description = "Build, run, test, and clean Zig projects"
 
     override fun commands(project: Project): List<ProjectCommand> {
         if (!ZigProjectTypeProvider.supports(project.root)) return emptyList()
+        val flags = zigBuildFlagsString(context)
         return listOf(
             command(
                 "build",
-                "zig build",
+                "zig build$flags",
                 "Build",
                 "Build the Zig project",
                 ProjectCommandKind.BUILD
             ),
             command(
                 "run",
-                "zig build run",
+                "zig build run$flags",
                 "Run",
                 "Build and run the Zig project",
                 ProjectCommandKind.RUN

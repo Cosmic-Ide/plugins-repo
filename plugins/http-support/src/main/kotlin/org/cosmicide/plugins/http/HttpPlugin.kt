@@ -1,6 +1,8 @@
 package org.cosmicide.plugins.http
 
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 import org.cosmicide.command.IdeCommand
 import org.cosmicide.command.registerCommands
 import org.cosmicide.core.editor.completion.CompletionItem
@@ -178,7 +180,9 @@ class HttpPlugin : CosmicPlugin by plugin(id = PLUGIN_ID) {
                 ) { ctx ->
                     val project = ctx.project ?: return@IdeCommand
                     HttpSessionManager.loadProjectEnvironments(project)
-                    val sampleFile = HttpSessionManager.ensureSampleHttpFile(project)
+                    val sampleFile = withContext(Dispatchers.IO) {
+                        HttpSessionManager.ensureSampleHttpFile(project)
+                    }
                     ctx.openFile(sampleFile)
                 }
             )
@@ -188,7 +192,7 @@ class HttpPlugin : CosmicPlugin by plugin(id = PLUGIN_ID) {
         context.registerSettingsSchema(
             id = "org.cosmicide.plugins.http.settings",
             label = "HTTP & REST Client",
-            description = "Configure inline Send Request lenses for .http and .rest files"
+            description = "Configure inline Send lenses, timeouts, redirects, TLS, and response limits"
         ) {
             section("Editor") {
                 add(
@@ -197,6 +201,71 @@ class HttpPlugin : CosmicPlugin by plugin(id = PLUGIN_ID) {
                         title = "Show inline Send Request lenses",
                         summary = "Display floating Send buttons above requests in .http and .rest files",
                         defaultValue = true
+                    )
+                )
+            }
+            section("Network & Limits") {
+                add(
+                    PluginSettingSpec.IntSlider(
+                        key = HttpSessionManager.SETTING_TIMEOUT_SECONDS,
+                        title = "Request timeout",
+                        summary = "Connect, socket, and request timeout in seconds",
+                        defaultValue = 30,
+                        minValue = 5,
+                        maxValue = 180,
+                        step = 5,
+                        unitSuffix = "s"
+                    )
+                )
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = HttpSessionManager.SETTING_FOLLOW_REDIRECTS,
+                        title = "Follow HTTP redirects",
+                        summary = "Automatically follow 3xx redirect responses",
+                        defaultValue = true
+                    )
+                )
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = HttpSessionManager.SETTING_VERIFY_SSL,
+                        title = "Verify TLS/SSL certificates",
+                        summary = "Disable only when testing local self-signed HTTPS servers",
+                        defaultValue = true
+                    )
+                )
+                add(
+                    PluginSettingSpec.IntSlider(
+                        key = HttpSessionManager.SETTING_MAX_RESPONSE_SIZE_KB,
+                        title = "Max response body size",
+                        summary = "Truncate responses larger than this limit to keep UI responsive",
+                        defaultValue = 2048,
+                        minValue = 128,
+                        maxValue = 8192,
+                        step = 256,
+                        unitSuffix = " KB"
+                    )
+                )
+            }
+            section("Environments & History") {
+                add(
+                    PluginSettingSpec.Text(
+                        key = HttpSessionManager.SETTING_DEFAULT_ENVIRONMENT,
+                        title = "Default environment",
+                        summary = "Initial environment selected when activating the plugin",
+                        defaultValue = "dev",
+                        placeholder = "dev"
+                    )
+                )
+                add(
+                    PluginSettingSpec.IntSlider(
+                        key = HttpSessionManager.SETTING_MAX_HISTORY_ENTRIES,
+                        title = "History retention limit",
+                        summary = "Maximum number of recent responses kept in session history",
+                        defaultValue = 50,
+                        minValue = 10,
+                        maxValue = 200,
+                        step = 10,
+                        unitSuffix = " items"
                     )
                 )
             }
@@ -274,10 +343,6 @@ class HttpPlugin : CosmicPlugin by plugin(id = PLUGIN_ID) {
         context.logger.info("HTTP / REST Client plugin activated (Ktor engine)")
     }
 
-    override fun deactivate() {
-        HttpSessionManager.shutdown()
-    }
-
     companion object {
         const val PLUGIN_ID = "org.cosmicide.plugins.http"
     }
@@ -324,7 +389,8 @@ private object HttpEditorActionProvider : EditorActionProvider {
                 id = "org.cosmicide.plugins.http.action.openRestTab",
                 label = "Open REST Client Tab",
                 description = "Open the mobile-optimized Insomnia REST API Client tab",
-                placement = EditorActionPlacement.OVERFLOW
+                placement = EditorActionPlacement.OVERFLOW,
+                group = "HTTP"
             ) { ctx ->
                 HttpSessionManager.loadProjectEnvironments(ctx.project)
                 HttpTabManager.openRestClientTab(ctx.project)
@@ -336,7 +402,8 @@ private object HttpEditorActionProvider : EditorActionProvider {
                 id = "org.cosmicide.plugins.http.action.newSampleHttpFile",
                 label = "New Sample requests.http",
                 description = "Create and open a sample requests.http file with inline ▶ Send lenses",
-                placement = EditorActionPlacement.OVERFLOW
+                placement = EditorActionPlacement.OVERFLOW,
+                group = "HTTP"
             ) { ctx ->
                 HttpSessionManager.loadProjectEnvironments(ctx.project)
                 val sampleFile = HttpSessionManager.ensureSampleHttpFile(ctx.project)
@@ -431,20 +498,22 @@ private object HttpDiagnosticProvider : DiagnosticProvider {
     override val displayName = "HTTP Request Validator"
     override val priority = 350
 
+    private val VAR_REF_REGEX = Regex("""\{\{([A-Za-z0-9_.-]+|\$[A-Za-z0-9_]+)(?:\s+[^}]*)?}}""")
+    private val BUILTINS = setOf("\$uuid", "\$guid", "\$timestamp", "\$isoTimestamp", "\$randomInt")
+
     override fun supports(context: EditorDocumentContext): Boolean =
         HttpFileParser.isHttpFile(context.file)
 
     override suspend fun analyze(context: EditorDocumentContext): List<DiagnosticItem> {
         val doc = HttpFileParser.parse(context.text, context.file)
         val envVars = HttpSessionManager.activeEnvironmentVariables()
-        val builtins = setOf("\$uuid", "\$timestamp", "\$randomInt")
         val diagnostics = mutableListOf<DiagnosticItem>()
         val lines = context.text.lines()
 
         lines.forEachIndexed { lineIdx, line ->
-            Regex("""\{\{([A-Za-z0-9_.-]+|\$[A-Za-z0-9_]+)}}""").findAll(line).forEach { match ->
+            VAR_REF_REGEX.findAll(line).forEach { match ->
                 val varName = match.groupValues[1]
-                if (varName !in builtins && varName !in doc.fileVariables && varName !in envVars) {
+                if (varName !in BUILTINS && varName !in doc.fileVariables && varName !in envVars) {
                     diagnostics += DiagnosticItem(
                         range = TextRange(
                             TextPosition(lineIdx, match.range.first),
@@ -490,6 +559,8 @@ private object HttpVariableHoverProvider : HoverProvider {
     override val displayName = "HTTP Variable Hover"
     override val priority = 350
 
+    private val HOVER_VAR_REGEX = Regex("""\{\{([A-Za-z0-9_.-]+)}}""")
+
     override fun supports(context: EditorDocumentContext): Boolean =
         HttpFileParser.isHttpFile(context.file)
 
@@ -498,7 +569,7 @@ private object HttpVariableHoverProvider : HoverProvider {
         position: TextPosition
     ): String? {
         val line = context.text.lineSequence().elementAtOrNull(position.line) ?: return null
-        val match = Regex("""\{\{([A-Za-z0-9_.-]+)}}""").findAll(line)
+        val match = HOVER_VAR_REGEX.findAll(line)
             .firstOrNull { position.column in it.range } ?: return null
         val name = match.groupValues[1]
         val doc = HttpFileParser.parse(context.text, context.file)

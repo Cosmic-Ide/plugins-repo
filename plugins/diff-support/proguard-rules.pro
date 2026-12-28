@@ -2,6 +2,3 @@
     public <init>();
     public *;
 }
-
--dontwarn kotlinx.serialization.**
--dontwarn org.cosmicide.core.editor.syntax.textmate.**

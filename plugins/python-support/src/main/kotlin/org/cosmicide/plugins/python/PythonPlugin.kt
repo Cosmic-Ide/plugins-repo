@@ -1,7 +1,9 @@
 package org.cosmicide.plugins.python
 
-import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import org.cosmicide.command.IdeCommand
 import org.cosmicide.command.registerCommands
 import org.cosmicide.editor.EditorAction
@@ -19,6 +21,7 @@ import org.cosmicide.editor.LspServerDefinition
 import org.cosmicide.editor.LspServerProvider
 import org.cosmicide.editor.LspServerRequest
 import org.cosmicide.editor.TreeSitterGrammarProvider
+import org.cosmicide.editor.registerTreeSitterGrammar
 import org.cosmicide.plugin.api.CosmicPlugin
 import org.cosmicide.plugin.api.ExtensionPoint
 import org.cosmicide.plugin.api.PluginContext
@@ -85,10 +88,19 @@ class PythonPlugin : CosmicPlugin by plugin(
         val commandService = context.services.require(IdeServices.COMMAND_EXECUTION)
         val processService = context.services.require(IdeServices.TOOL_PROCESS)
 
-        context.register(
-            point = EditorExtensionPoints.TREE_SITTER_PROVIDER,
-            extension = PythonTreeSitterGrammarProvider,
-            priority = 350
+        val pythonTreeSitterPointer = runCatching { PythonTreeSitterNative.languagePointer() }
+            .onFailure { error ->
+                context.logger.warn("Python Tree-sitter grammar could not be loaded", error)
+            }
+            .getOrDefault(0L)
+        context.registerTreeSitterGrammar(
+            id = "org.cosmicide.plugins.python.treesitter",
+            displayName = "Python Tree-sitter highlighting",
+            languageId = "python",
+            highlightQuery = PythonTreeSitterGrammarProvider.highlightQuery,
+            languagePointer = pythonTreeSitterPointer,
+            priority = 350,
+            "py", "pyw", "pyi"
         )
         context.register(
             point = EditorExtensionPoints.LSP_SERVER_PROVIDER,
@@ -121,11 +133,15 @@ class PythonPlugin : CosmicPlugin by plugin(
                 val storageDir = context.services.get(PluginStorage.KEY)?.cacheDir
                     ?: project.root.resolve(".cosmic/cache")
                 val fallbackScript = PythonDapBridge.ensureScript(storageDir)
+                val pythonBin = resolvePythonExecutable(context, project.root)
                 CommandRequest(
                     command = "sh",
                     arguments = listOf(
                         "-c",
-                        "if python3 -c 'import debugpy' >/dev/null 2>&1; then exec python3 -m debugpy.adapter; else exec python3 -u '${fallbackScript.absolutePath}'; fi"
+                        "if \"\$1\" -c 'import debugpy' >/dev/null 2>&1; then exec \"\$1\" -m debugpy.adapter; else exec \"\$1\" -u \"\$2\"; fi",
+                        "sh",
+                        pythonBin,
+                        fallbackScript.absolutePath
                     ),
                     workingDirectory = project.root
                 )
@@ -137,6 +153,9 @@ class PythonPlugin : CosmicPlugin by plugin(
             priority = 350
         )
         context.events.emit("dap.adapter.register", pythonDapDescriptor)
+        context.registerDisposable {
+            context.events.emit("dap.adapter.unregister", mapOf("id" to pythonDapDescriptor["id"]))
+        }
         context.register(
             point = ProjectExtensionPoints.TYPE_PROVIDER,
             extension = PythonProjectTypeProvider,
@@ -144,33 +163,33 @@ class PythonPlugin : CosmicPlugin by plugin(
         )
         context.register(
             point = ProjectExtensionPoints.CREATION_PROVIDER,
-            extension = PythonProjectCreationProvider(commandService),
+            extension = PythonProjectCreationProvider(commandService, context),
             priority = 350
         )
         context.register(
             point = ProjectExtensionPoints.COMMAND_PROVIDER,
-            extension = PythonProjectCommandProvider,
+            extension = PythonProjectCommandProvider(context),
             priority = 350
         )
         context.register(
             point = ProjectExtensionPoints.RUN_CONFIGURATION_PROVIDER,
-            extension = PythonRunConfigurationProvider,
+            extension = PythonRunConfigurationProvider(context),
             priority = 350
         )
         context.register(
             point = ProjectExtensionPoints.TASK_PROVIDER,
-            extension = PythonProjectTaskProvider,
+            extension = PythonProjectTaskProvider(context),
             priority = 350
         )
         context.register(
             point = ProjectExtensionPoints.ACTION_PROVIDER,
-            extension = PythonProjectActionProvider(commandService),
+            extension = PythonProjectActionProvider(commandService, context),
             priority = 350
         )
         context.registerSettingsSchema(
             id = "org.cosmicide.plugins.python.settings",
             label = "Python & Ruff",
-            description = "Configure Python virtual environments, pylsp, Ruff formatting, and pytest"
+            description = "Configure Python interpreters, pylsp, Ruff formatting, and pytest"
         ) {
             section("Environment & Tools") {
                 add(
@@ -182,10 +201,45 @@ class PythonPlugin : CosmicPlugin by plugin(
                     )
                 )
                 add(
+                    PluginSettingSpec.Text(
+                        key = "pythonPath",
+                        title = "Custom Python interpreter",
+                        summary = "Optional path or command name for Python when no .venv is selected",
+                        defaultValue = "",
+                        placeholder = "python"
+                    )
+                )
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "pytestVerbose",
+                        title = "Verbose pytest output (-v)",
+                        summary = "Show individual test names when running pytest",
+                        defaultValue = true
+                    )
+                )
+            }
+            section("Language Server & Formatting") {
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "enableLsp",
+                        title = "Enable python-lsp-server",
+                        summary = "Use pylsp for Python completions, diagnostics, and navigation",
+                        defaultValue = true
+                    )
+                )
+                add(
                     PluginSettingSpec.Toggle(
                         key = "enableInlayHints",
                         title = "Enable pylsp inlay hints",
                         summary = "Show inline parameter and type hints",
+                        defaultValue = true
+                    )
+                )
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "enableFormatter",
+                        title = "Enable Ruff formatter",
+                        summary = "Format Python files using ruff format",
                         defaultValue = true
                     )
                 )
@@ -200,14 +254,6 @@ class PythonPlugin : CosmicPlugin by plugin(
                         step = 4
                     )
                 )
-                add(
-                    PluginSettingSpec.Toggle(
-                        key = "pytestVerbose",
-                        title = "Verbose pytest output (-v)",
-                        summary = "Show individual test names when running pytest",
-                        defaultValue = true
-                    )
-                )
             }
         }
         context.registerStatusBarItem(
@@ -217,9 +263,9 @@ class PythonPlugin : CosmicPlugin by plugin(
             val project = statusContext.project
             val isPy = PythonProjectTypeProvider.supports(project.root) ||
                     statusContext.activeFile?.extension?.lowercase() in PYTHON_FILE_EXTENSIONS
-            if (!isPy) return@registerStatusBarItem flowOf(null)
-            val hasVenv = project.root.resolve(".venv/bin/python").exists()
-            flowOf(
+            if (!isPy) return@registerStatusBarItem kotlinx.coroutines.flow.flowOf(null)
+            context.settings.observeBoolean("preferVenv", true).map { preferVenv ->
+                val hasVenv = preferVenv && project.root.resolve(".venv/bin/python").exists()
                 StatusBarItem(
                     id = "python.env",
                     text = if (hasVenv) "Python · .venv" else "Python · System",
@@ -254,18 +300,16 @@ class PythonPlugin : CosmicPlugin by plugin(
                                 ),
                                 placeholder = "Select a Python action…"
                             ) ?: return@launch
+                            val py = shellSingleQuote(resolvePythonExecutable(context, project.root))
                             val cmd = when (picked.id) {
-                                "pytest" -> pythonShellCommand(
-                                    if (context.settings.getBoolean(
-                                            "pytestVerbose",
-                                            true
-                                        )
-                                    ) "-m pytest -v" else "-m pytest"
-                                )
-
+                                "pytest" -> if (context.settings.getBoolean("pytestVerbose", true)) {
+                                    "$py -m pytest -v"
+                                } else {
+                                    "$py -m pytest"
+                                }
                                 "ruffFormat" -> "ruff format ."
                                 "ruffCheck" -> "ruff check ."
-                                "createVenv" -> "python -m venv --system-site-packages .venv"
+                                "createVenv" -> "$py -m venv --system-site-packages .venv"
                                 else -> return@launch
                             }
                             context.services.get(IdeServices.TERMINAL)?.openTerminal(
@@ -277,7 +321,7 @@ class PythonPlugin : CosmicPlugin by plugin(
                         }
                     }
                 )
-            )
+            }
         }
         context.registerCommands(
             id = "org.cosmicide.plugins.python.ideCommands",
@@ -325,11 +369,12 @@ class PythonPlugin : CosmicPlugin by plugin(
                     val entryPoint = findPythonEntryPoint(project.root) ?: return@IdeCommand
                     val terminal = context.services.get(IdeServices.TERMINAL)
                     val ui = context.services.get(IdeServices.USER_INTERACTION)
+                    val pyCmd = "${shellSingleQuote(resolvePythonExecutable(context, project.root))} ${shellSingleQuote(entryPoint)}"
                     if (terminal?.openTerminal(
                             "Run $entryPoint",
                             project.root,
                             "sh",
-                            listOf("-c", pythonShellCommand(entryPoint))
+                            listOf("-c", pyCmd)
                         ) != true
                     ) {
                         ui?.notify("Terminal service unavailable", NotificationSeverity.WARNING)
@@ -348,11 +393,13 @@ class PythonPlugin : CosmicPlugin by plugin(
                     val project = cmdContext.project ?: return@IdeCommand
                     val terminal = context.services.get(IdeServices.TERMINAL)
                     val ui = context.services.get(IdeServices.USER_INTERACTION)
+                    val pytestFlag = if (context.settings.getBoolean("pytestVerbose", true)) "-m pytest -v" else "-m pytest"
+                    val pyCmd = "${shellSingleQuote(resolvePythonExecutable(context, project.root))} $pytestFlag"
                     if (terminal?.openTerminal(
                             "Pytest",
                             project.root,
                             "sh",
-                            listOf("-c", pythonShellCommand("-m pytest"))
+                            listOf("-c", pyCmd)
                         ) != true
                     ) {
                         ui?.notify("Terminal service unavailable", NotificationSeverity.WARNING)
@@ -396,8 +443,33 @@ private fun findPythonEntryPoint(root: File): String? = when {
     else -> null
 }
 
-private fun pythonShellCommand(arguments: String): String {
-    return "if [ -x .venv/bin/python ]; then .venv/bin/python $arguments; else python $arguments; fi"
+private fun resolvePythonExecutable(context: PluginContext, projectRoot: File): String {
+    val preferVenv = context.settings.getBoolean("preferVenv", true)
+    if (preferVenv) {
+        val venvPython = projectRoot.resolve(".venv/bin/python")
+        if (venvPython.isFile && venvPython.canExecute()) return venvPython.absolutePath
+    }
+    return resolveBasePythonExecutable(context)
+}
+
+private fun resolveBasePythonExecutable(context: PluginContext): String =
+    context.settings.getString("pythonPath", "").trim().ifEmpty { "python" }
+
+private fun shellSingleQuote(value: String): String =
+    if (value.all { it.isLetterOrDigit() || it in "-._/:=" }) value
+    else "'${value.replace("'", "'\"'\"'")}'"
+
+private fun pythonShellCommand(
+    arguments: String,
+    customPython: String = "python",
+    preferVenv: Boolean = true
+): String {
+    val base = shellSingleQuote(customPython)
+    return if (preferVenv) {
+        "if [ -x .venv/bin/python ]; then .venv/bin/python $arguments; else $base $arguments; fi"
+    } else {
+        "$base $arguments"
+    }
 }
 
 private fun Project.hasPythonTests(): Boolean {
@@ -405,7 +477,7 @@ private fun Project.hasPythonTests(): Boolean {
             root.resolve("pytest.ini").isFile ||
             root.resolve("conftest.py").isFile ||
             root.listFiles()?.any {
-                it.isFile && it.name.startsWith("test_") && it.extension == "py"
+                it.isFile && it.name.startsWith("test_") && it.extension.lowercase() == "py"
             } == true
 }
 
@@ -437,12 +509,15 @@ private fun pythonDirectCommand(
     val project = cmdContext.project ?: return@IdeCommand
     val terminal = context.services.get(IdeServices.TERMINAL)
     val ui = context.services.get(IdeServices.USER_INTERACTION)
-    if (terminal?.openTerminal(title, project.root, executable, args) != true) {
+    val resolvedExec = if (executable == "python") resolvePythonExecutable(context, project.root) else executable
+    if (terminal?.openTerminal(title, project.root, resolvedExec, args) != true) {
         ui?.notify("Terminal service unavailable", NotificationSeverity.WARNING)
     }
 }
 
-private object PythonRunConfigurationProvider : RunConfigurationProvider {
+private class PythonRunConfigurationProvider(
+    private val context: PluginContext
+) : RunConfigurationProvider {
     override val id = "org.cosmicide.plugins.python.runConfigurations"
     override val displayName = "Python run configurations"
     override val description = "Run configurations for Python entry points and pytest"
@@ -451,13 +526,16 @@ private object PythonRunConfigurationProvider : RunConfigurationProvider {
         PythonProjectTypeProvider.supports(project.root)
 
     override suspend fun configurations(project: Project): List<RunConfiguration> {
+        val basePython = resolveBasePythonExecutable(context)
+        val preferVenv = context.settings.getBoolean("preferVenv", true)
+        val pytestArgs = if (context.settings.getBoolean("pytestVerbose", true)) "-m pytest -v" else "-m pytest"
         return buildList {
             findPythonEntryPoint(project.root)?.let { entryPoint ->
                 add(
                     RunConfiguration(
                         id = "org.cosmicide.plugins.python.run.entry",
                         name = "Run $entryPoint",
-                        command = pythonShellCommand(entryPoint),
+                        command = pythonShellCommand(shellSingleQuote(entryPoint), basePython, preferVenv),
                         workingDirectory = project.root,
                         description = "Run the Python application",
                         supportsDebug = true
@@ -469,7 +547,7 @@ private object PythonRunConfigurationProvider : RunConfigurationProvider {
                     RunConfiguration(
                         id = "org.cosmicide.plugins.python.run.pytest",
                         name = "Pytest",
-                        command = pythonShellCommand("-m pytest"),
+                        command = pythonShellCommand(pytestArgs, basePython, preferVenv),
                         workingDirectory = project.root,
                         description = "Run the project test suite with pytest"
                     )
@@ -490,8 +568,8 @@ private class PythonLanguageServerProvider(
     override val priority = 350
 
     override fun supports(request: LspServerRequest): Boolean {
-        return request.extension.equals("py", ignoreCase = true) ||
-            request.extension.equals("pyi", ignoreCase = true)
+        return context.settings.getBoolean("enableLsp", true) &&
+            request.extension.lowercase() in PYTHON_FILE_EXTENSIONS
     }
 
     override fun createDefinition(request: LspServerRequest): LspServerDefinition {
@@ -519,43 +597,66 @@ private class RuffFormatterProvider(
     override val description = "Formats Python files using Ruff"
     override val priority = 300
 
+    @Volatile
+    private var cachedRuffAvailable: Boolean? = null
+
+    @Volatile
+    private var ruffCheckedAtMs: Long = 0L
+
     override fun supports(request: EditorFormatterRequest): Boolean =
-        request.file.extension.lowercase() in PYTHON_FILE_EXTENSIONS
+        context.settings.getBoolean("enableFormatter", true) &&
+            request.file.extension.lowercase() in PYTHON_FILE_EXTENSIONS
 
     override fun format(request: EditorFormatterRequest): EditorFormatterResult = runBlocking {
         formatAsync(request)
     }
 
+    private suspend fun isRuffAvailable(workDir: File): Boolean {
+        val now = System.currentTimeMillis()
+        cachedRuffAvailable?.let { cached ->
+            if (now - ruffCheckedAtMs < 30_000L) return cached
+        }
+        return commands.isCommandAvailable("ruff", workDir).also { available ->
+            cachedRuffAvailable = available
+            ruffCheckedAtMs = System.currentTimeMillis()
+        }
+    }
+
     override suspend fun formatAsync(request: EditorFormatterRequest): EditorFormatterResult {
         val workDir = request.project?.root ?: request.file.parentFile ?: File("/")
-        if (!commands.isCommandAvailable(
-                "ruff",
-                workDir
-            )
-        ) return EditorFormatterResult(request.text)
+        if (!isRuffAvailable(workDir)) return EditorFormatterResult(request.text)
         val lineLength = context.settings.getInt("ruffLineLength", 88)
-        val tempFile =
-            context.storage.resolveCache("ruff-${System.nanoTime()}.${request.file.extension}")
-        return try {
-            tempFile.parentFile?.mkdirs()
-            tempFile.writeText(request.text)
-            val res = commands.execute(
-                CommandRequest(
-                    command = "ruff",
-                    arguments = listOf(
-                        "format",
-                        "--line-length",
-                        lineLength.toString(),
-                        tempFile.absolutePath
-                    ),
-                    workingDirectory = workDir
+        return withContext(Dispatchers.IO) {
+            val stamp = System.nanoTime()
+            val inputFile = context.storage.resolveCache("ruff-in-$stamp.${request.file.extension}")
+            val outputFile = context.storage.resolveCache("ruff-out-$stamp.${request.file.extension}")
+            try {
+                inputFile.parentFile?.mkdirs()
+                inputFile.writeText(request.text)
+                val res = commands.execute(
+                    CommandRequest(
+                        command = "sh",
+                        arguments = listOf(
+                            "-c",
+                            "ruff format --line-length \"\$1\" --stdin-filename \"\$2\" - < \"\$3\" > \"\$4\"",
+                            "sh",
+                            lineLength.toString(),
+                            request.file.absolutePath,
+                            inputFile.absolutePath,
+                            outputFile.absolutePath
+                        ),
+                        workingDirectory = workDir
+                    )
                 )
-            )
-            if (res.successful) EditorFormatterResult(tempFile.readText()) else EditorFormatterResult(
-                request.text
-            )
-        } finally {
-            runCatching { tempFile.delete() }
+                if (res.successful && outputFile.isFile) {
+                    EditorFormatterResult(outputFile.readText())
+                } else {
+                    EditorFormatterResult(request.text)
+                }
+            } finally {
+                runCatching { inputFile.delete() }
+                runCatching { outputFile.delete() }
+            }
         }
     }
 }
@@ -577,8 +678,10 @@ private class PythonEditorActionProvider(
                 description = "Execute the current Python file",
                 placement = EditorActionPlacement.RUN_MENU
             ) { ctx ->
+                val py = shellSingleQuote(resolvePythonExecutable(context, ctx.project.root))
+                val relQuoted = shellSingleQuote(rel)
                 val cmd =
-                    if (isTest) pythonShellCommand("-m pytest '$rel'") else pythonShellCommand("'$rel'")
+                    if (isTest) "$py -m pytest $relQuoted" else "$py $relQuoted"
                 context.services.get(IdeServices.TERMINAL)?.openTerminal(
                     title = file.name,
                     workingDirectory = ctx.project.root,
@@ -605,79 +708,88 @@ private class PythonContextMenuProvider(
                 id = "$id.runFile",
                 label = "Run ${context.file.name}"
             ) { ctx ->
+                val py = shellSingleQuote(resolvePythonExecutable(this.context, ctx.project.root))
                 this.context.services.get(IdeServices.TERMINAL)?.openTerminal(
                     title = "Run ${ctx.file.name}",
                     workingDirectory = ctx.project.root,
                     command = "sh",
-                    arguments = listOf("-c", pythonShellCommand("'$rel'"))
+                    arguments = listOf("-c", "$py ${shellSingleQuote(rel)}")
                 )
             }
         )
     }
 }
 
-private object PythonProjectTaskProvider : ProjectTaskProvider {
+private class PythonProjectTaskProvider(
+    private val context: PluginContext
+) : ProjectTaskProvider {
     override val id = "org.cosmicide.plugins.python.tasks"
     override val displayName = "Python Tasks"
 
     override fun supports(project: Project): Boolean =
         PythonProjectTypeProvider.supports(project.root)
 
-    override suspend fun tasks(project: Project): List<ProjectTask> = buildList {
-        findPythonEntryPoint(project.root)?.let { entry ->
+    override suspend fun tasks(project: Project): List<ProjectTask> {
+        val basePython = resolveBasePythonExecutable(context)
+        val preferVenv = context.settings.getBoolean("preferVenv", true)
+        val pytestArgs = if (context.settings.getBoolean("pytestVerbose", true)) "-m pytest -v" else "-m pytest"
+        return buildList {
+            findPythonEntryPoint(project.root)?.let { entry ->
+                add(
+                    ProjectTask(
+                        "$id.run",
+                        "Run $entry",
+                        pythonShellCommand(shellSingleQuote(entry), basePython, preferVenv),
+                        "Run Python entry point",
+                        "Run"
+                    )
+                )
+            }
             add(
                 ProjectTask(
-                    "$id.run",
-                    "Run $entry",
-                    pythonShellCommand(entry),
-                    "Run Python entry point",
-                    "Run"
+                    "$id.pytest",
+                    "Run pytest",
+                    pythonShellCommand(pytestArgs, basePython, preferVenv),
+                    "Run test suite",
+                    "Verification"
                 )
             )
-        }
-        add(
-            ProjectTask(
-                "$id.pytest",
-                "Run pytest",
-                pythonShellCommand("-m pytest"),
-                "Run test suite",
-                "Verification"
-            )
-        )
-        add(
-            ProjectTask(
-                "$id.ruffFormat",
-                "ruff format .",
-                "ruff format .",
-                "Format Python code",
-                "Formatting"
-            )
-        )
-        add(
-            ProjectTask(
-                "$id.ruffCheck",
-                "ruff check .",
-                "ruff check .",
-                "Lint Python code",
-                "Verification"
-            )
-        )
-        if (project.isBuildablePythonPackage()) {
             add(
                 ProjectTask(
-                    "$id.build",
-                    "python -m build",
-                    "python -m build",
-                    "Build wheel and sdist",
-                    "Build"
+                    "$id.ruffFormat",
+                    "ruff format .",
+                    "ruff format .",
+                    "Format Python code",
+                    "Formatting"
                 )
             )
+            add(
+                ProjectTask(
+                    "$id.ruffCheck",
+                    "ruff check .",
+                    "ruff check .",
+                    "Lint Python code",
+                    "Verification"
+                )
+            )
+            if (project.isBuildablePythonPackage()) {
+                add(
+                    ProjectTask(
+                        "$id.build",
+                        "python -m build",
+                        pythonShellCommand("-m build", basePython, preferVenv),
+                        "Build wheel and sdist",
+                        "Build"
+                    )
+                )
+            }
         }
     }
 }
 
 private class PythonProjectActionProvider(
-    private val commands: CommandExecutionService
+    private val commands: CommandExecutionService,
+    private val context: PluginContext
 ) : ProjectActionProvider {
     override val id = "org.cosmicide.plugins.python.actions"
     override val displayName = "Python Actions"
@@ -718,9 +830,10 @@ private class PythonProjectActionProvider(
         return when (request.actionId) {
             "createVenv" -> {
                 reporter.report(OperationUpdate("Creating .venv…\n"))
+                val basePython = resolveBasePythonExecutable(context)
                 val res = commands.execute(
                     CommandRequest(
-                        "python",
+                        basePython,
                         listOf("-m", "venv", "--system-site-packages", ".venv"),
                         request.project.root
                     )
@@ -731,8 +844,9 @@ private class PythonProjectActionProvider(
 
             "installReqs" -> {
                 reporter.report(OperationUpdate("Installing requirements.txt…\n"))
+                val basePython = shellSingleQuote(resolveBasePythonExecutable(context))
                 val cmd =
-                    "python -m venv --system-site-packages .venv && .venv/bin/python -m pip install -r requirements.txt"
+                    "$basePython -m venv --system-site-packages .venv && .venv/bin/python -m pip install -r requirements.txt"
                 val res = commands.execute(
                     CommandRequest(
                         "sh",
@@ -765,6 +879,17 @@ private class PythonProjectActionProvider(
     }
 }
 
+private object PythonTreeSitterNative {
+    private const val LIBRARY = "python_treesitter"
+
+    init {
+        System.loadLibrary(LIBRARY)
+    }
+
+    @JvmStatic
+    external fun languagePointer(): Long
+}
+
 private object PythonTreeSitterGrammarProvider : TreeSitterGrammarProvider {
     override val id = "org.cosmicide.plugins.python.treesitter"
     override val displayName = "Python Tree-sitter highlighting"
@@ -791,10 +916,7 @@ private class PythonLanguageServerConnection(
     @Synchronized
     override fun start() {
         check(process == null) { "python-lsp-server connection has already started" }
-        val preferVenv = context.settings.getBoolean("preferVenv", true)
-        val venvPython = request.project.root.resolve(".venv/bin/python")
-        val pythonBin =
-            if (preferVenv && venvPython.isFile && venvPython.canExecute()) venvPython.absolutePath else "python"
+        val pythonBin = resolvePythonExecutable(context, request.project.root)
         process = processes.start(
             CommandRequest(
                 command = pythonBin,
@@ -875,13 +997,14 @@ private object PythonProjectTypeProvider : ProjectTypeProvider {
     override fun supports(projectRoot: File): Boolean {
         return PYTHON_PROJECT_MARKERS.any { projectRoot.resolve(it).exists() } ||
             projectRoot.listFiles()?.any {
-                it.isFile && it.extension.equals("py", ignoreCase = true)
+                it.isFile && it.extension.lowercase() in setOf("py", "pyw")
             } == true
     }
 }
 
 private class PythonProjectCreationProvider(
-    private val commands: CommandExecutionService
+    private val commands: CommandExecutionService,
+    private val context: PluginContext
 ) : ProjectCreationProvider {
     override val id = "org.cosmicide.plugins.python.createProject"
     override val displayName = "New Python project"
@@ -938,7 +1061,7 @@ private class PythonProjectCreationProvider(
             reporter.report(OperationUpdate("Creating project virtual environment…\n"))
             val result = commands.execute(
                 CommandRequest(
-                    command = "python",
+                    command = resolveBasePythonExecutable(context),
                     arguments = listOf(
                         "-m",
                         "venv",
@@ -991,20 +1114,25 @@ private class PythonProjectCreationProvider(
     }
 }
 
-private object PythonProjectCommandProvider : ProjectCommandProvider {
+private class PythonProjectCommandProvider(
+    private val context: PluginContext
+) : ProjectCommandProvider {
     override val id = "org.cosmicide.plugins.python.commands"
     override val displayName = "Python commands"
     override val description = "Run, test, format, lint, build, and sync Python projects"
 
     override fun commands(project: Project): List<ProjectCommand> {
         if (!PythonProjectTypeProvider.supports(project.root)) return emptyList()
+        val basePython = resolveBasePythonExecutable(context)
+        val preferVenv = context.settings.getBoolean("preferVenv", true)
+        val pytestArgs = if (context.settings.getBoolean("pytestVerbose", true)) "-m pytest -v" else "-m pytest"
 
         return buildList {
-            findEntryPoint(project.root)?.let { entryPoint ->
+            findPythonEntryPoint(project.root)?.let { entryPoint ->
                 add(
                     command(
                         name = "run",
-                        command = pythonCommand(entryPoint),
+                        command = pythonShellCommand(shellSingleQuote(entryPoint), basePython, preferVenv),
                         label = "Run $entryPoint",
                         description = "Run the Python application",
                         kind = ProjectCommandKind.RUN
@@ -1012,11 +1140,11 @@ private object PythonProjectCommandProvider : ProjectCommandProvider {
                 )
             }
 
-            if (project.hasTests()) {
+            if (project.hasPythonTests()) {
                 add(
                     command(
                         name = "test",
-                        command = pythonModuleCommand("pytest"),
+                        command = pythonShellCommand(pytestArgs, basePython, preferVenv),
                         label = "Run tests",
                         description = "Run the project test suite"
                     )
@@ -1041,11 +1169,11 @@ private object PythonProjectCommandProvider : ProjectCommandProvider {
                 )
             )
 
-            if (project.isBuildablePackage()) {
+            if (project.isBuildablePythonPackage()) {
                 add(
                     command(
                         name = "build",
-                        command = "python -m build",
+                        command = pythonShellCommand("-m build", basePython, preferVenv),
                         label = "Build package",
                         description = "Build the package source distribution and wheel",
                         kind = ProjectCommandKind.BUILD
@@ -1058,7 +1186,7 @@ private object PythonProjectCommandProvider : ProjectCommandProvider {
                     add(
                         command(
                             name = "dependencies.runtime",
-                            command = venvPipCommand("-r requirements.txt"),
+                            command = venvPipCommand(basePython, "-r requirements.txt"),
                             label = "Install requirements",
                             description = "Install requirements.txt into the project virtual environment",
                             kind = ProjectCommandKind.SYNC
@@ -1069,18 +1197,18 @@ private object PythonProjectCommandProvider : ProjectCommandProvider {
                     add(
                         command(
                             name = "dependencies.development",
-                            command = venvPipCommand("-r requirements-dev.txt"),
+                            command = venvPipCommand(basePython, "-r requirements-dev.txt"),
                             label = "Install development requirements",
                             description = "Install requirements-dev.txt into the project virtual environment",
                             kind = ProjectCommandKind.SYNC
                         )
                     )
                 }
-                if (project.isBuildablePackage()) {
+                if (project.isBuildablePythonPackage()) {
                     add(
                         command(
                             name = "dependencies.editable",
-                            command = venvPipCommand("-e ."),
+                            command = venvPipCommand(basePython, "-e ."),
                             label = "Install package editable",
                             description = "Install this package into the project virtual environment",
                             kind = ProjectCommandKind.SYNC
@@ -1100,41 +1228,10 @@ private object PythonProjectCommandProvider : ProjectCommandProvider {
         }
     }
 
-    private fun findEntryPoint(root: File): String? {
-        return when {
-            root.resolve("main.py").isFile -> "main.py"
-            root.resolve("__main__.py").isFile -> "__main__.py"
-            else -> null
-        }
-    }
-
-    private fun pythonCommand(arguments: String): String {
-        return "if [ -x .venv/bin/python ]; then .venv/bin/python $arguments; else python $arguments; fi"
-    }
-
-    private fun pythonModuleCommand(module: String): String {
-        return pythonCommand("-m $module")
-    }
-
-    private fun venvPipCommand(arguments: String): String {
-        return "python -m venv --system-site-packages .venv && " +
+    private fun venvPipCommand(basePython: String, arguments: String): String {
+        val py = shellSingleQuote(basePython)
+        return "$py -m venv --system-site-packages .venv && " +
             ".venv/bin/python -m pip install $arguments"
-    }
-
-    private fun Project.hasTests(): Boolean {
-        return root.resolve("tests").isDirectory ||
-            root.resolve("pytest.ini").isFile ||
-            root.resolve("conftest.py").isFile ||
-            root.listFiles()?.any {
-                it.isFile && it.name.startsWith("test_") && it.extension == "py"
-            } == true
-    }
-
-    private fun Project.isBuildablePackage(): Boolean {
-        if (root.resolve("setup.py").isFile) return true
-        val pyproject = root.resolve("pyproject.toml")
-        return pyproject.isFile &&
-            runCatching { "[build-system]" in pyproject.readText() }.getOrDefault(false)
     }
 
     private fun command(
@@ -1162,7 +1259,7 @@ private fun String.toPythonPackageName(): String {
     return normalized.takeIf { it.firstOrNull()?.isLetter() == true } ?: "package_name"
 }
 
-private val PYTHON_FILE_EXTENSIONS = setOf("py", "pyi")
+private val PYTHON_FILE_EXTENSIONS = setOf("py", "pyw", "pyi")
 private val PYTHON_PROJECT_MARKERS = setOf(
     "pyproject.toml",
     "requirements.txt",
@@ -1178,6 +1275,7 @@ private val PYTHON_INSTALL_COMMAND = """
         python \
         python-lsp-server \
         python-lsp-black \
+        python-debugpy \
         ruff \
         python-pytest \
         python-build \

@@ -29,9 +29,11 @@
     }
   ],
   "capabilities": [
+    "editor.language",
     "editor.lsp",
     "editor.intelligence",
     "commands.register",
+    "process.execute",
     "terminal.open",
     "ui.settings",
     "ui.statusBar",

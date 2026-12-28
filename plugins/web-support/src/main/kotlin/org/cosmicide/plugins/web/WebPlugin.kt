@@ -1,7 +1,10 @@
 package org.cosmicide.plugins.web
 
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 import org.cosmicide.command.IdeCommand
 import org.cosmicide.command.registerCommands
 import org.cosmicide.editor.EditorAction
@@ -84,11 +87,38 @@ class WebPlugin : CosmicPlugin by plugin(
         val htmlQuery = loadQuery("tree-sitter/html.scm")
         val cssQuery = loadQuery("tree-sitter/css.scm")
 
+        val javaScriptPointer = runCatching { WebTreeSitterNative.javaScriptLanguagePointer() }
+            .onFailure { error ->
+                context.logger.warn("JavaScript Tree-sitter grammar could not be loaded", error)
+            }
+            .getOrDefault(0L)
+        val typeScriptPointer = runCatching { WebTreeSitterNative.typeScriptLanguagePointer() }
+            .onFailure { error ->
+                context.logger.warn("TypeScript Tree-sitter grammar could not be loaded", error)
+            }
+            .getOrDefault(0L)
+        val tsxPointer = runCatching { WebTreeSitterNative.tsxLanguagePointer() }
+            .onFailure { error ->
+                context.logger.warn("TSX Tree-sitter grammar could not be loaded", error)
+            }
+            .getOrDefault(0L)
+        val htmlPointer = runCatching { WebTreeSitterNative.htmlLanguagePointer() }
+            .onFailure { error ->
+                context.logger.warn("HTML Tree-sitter grammar could not be loaded", error)
+            }
+            .getOrDefault(0L)
+        val cssPointer = runCatching { WebTreeSitterNative.cssLanguagePointer() }
+            .onFailure { error ->
+                context.logger.warn("CSS Tree-sitter grammar could not be loaded", error)
+            }
+            .getOrDefault(0L)
+
         context.registerTreeSitterGrammar(
             id = "org.cosmicide.plugins.web.treesitter.javascript",
             displayName = "JavaScript TreeSitter",
             languageId = "javascript",
             highlightQuery = jsQuery,
+            languagePointer = javaScriptPointer,
             fileExtensions = arrayOf("js", "mjs", "cjs", "jsx")
         )
         context.registerTreeSitterGrammar(
@@ -96,13 +126,23 @@ class WebPlugin : CosmicPlugin by plugin(
             displayName = "TypeScript TreeSitter",
             languageId = "typescript",
             highlightQuery = tsQuery,
-            fileExtensions = arrayOf("ts", "mts", "cts", "tsx")
+            languagePointer = typeScriptPointer,
+            fileExtensions = arrayOf("ts", "mts", "cts")
+        )
+        context.registerTreeSitterGrammar(
+            id = "org.cosmicide.plugins.web.treesitter.tsx",
+            displayName = "TSX TreeSitter",
+            languageId = "tsx",
+            highlightQuery = tsQuery,
+            languagePointer = tsxPointer,
+            fileExtensions = arrayOf("tsx")
         )
         context.registerTreeSitterGrammar(
             id = "org.cosmicide.plugins.web.treesitter.html",
             displayName = "HTML TreeSitter",
             languageId = "html",
             highlightQuery = htmlQuery,
+            languagePointer = htmlPointer,
             fileExtensions = arrayOf("html", "htm")
         )
         context.registerTreeSitterGrammar(
@@ -110,10 +150,11 @@ class WebPlugin : CosmicPlugin by plugin(
             displayName = "CSS TreeSitter",
             languageId = "css",
             highlightQuery = cssQuery,
+            languagePointer = cssPointer,
             fileExtensions = arrayOf("css", "scss", "less")
         )
 
-        val queriesMap = mapOf(
+        val tsQueries = mapOf(
             "js" to jsQuery,
             "mjs" to jsQuery,
             "cjs" to jsQuery,
@@ -121,17 +162,51 @@ class WebPlugin : CosmicPlugin by plugin(
             "ts" to tsQuery,
             "mts" to tsQuery,
             "cts" to tsQuery,
-            "tsx" to tsQuery,
-            "html" to htmlQuery,
-            "htm" to htmlQuery,
-            "css" to cssQuery,
-            "scss" to cssQuery,
-            "less" to cssQuery
+            "tsx" to tsQuery
         )
+        val htmlQueries = mapOf("html" to htmlQuery, "htm" to htmlQuery)
+        val cssQueries = mapOf("css" to cssQuery, "scss" to cssQuery, "less" to cssQuery)
 
         context.register(
             point = EditorExtensionPoints.LSP_SERVER_PROVIDER,
-            extension = WebServerProvider(processService, context, context.logger, queriesMap),
+            extension = WebLspServerProvider(
+                id = "org.cosmicide.plugins.web.lsp.ts",
+                displayName = "TypeScript / JavaScript LSP",
+                serverCommand = "typescript-language-server",
+                supportedExtensions = TS_JS_EXTENSIONS,
+                processes = processService,
+                context = context,
+                logger = context.logger,
+                highlightQueries = tsQueries
+            ),
+            priority = 350
+        )
+        context.register(
+            point = EditorExtensionPoints.LSP_SERVER_PROVIDER,
+            extension = WebLspServerProvider(
+                id = "org.cosmicide.plugins.web.lsp.html",
+                displayName = "HTML LSP",
+                serverCommand = "vscode-html-languageserver",
+                supportedExtensions = HTML_EXTENSIONS,
+                processes = processService,
+                context = context,
+                logger = context.logger,
+                highlightQueries = htmlQueries
+            ),
+            priority = 350
+        )
+        context.register(
+            point = EditorExtensionPoints.LSP_SERVER_PROVIDER,
+            extension = WebLspServerProvider(
+                id = "org.cosmicide.plugins.web.lsp.css",
+                displayName = "CSS / SCSS / Less LSP",
+                serverCommand = "vscode-css-languageserver",
+                supportedExtensions = CSS_EXTENSIONS,
+                processes = processService,
+                context = context,
+                logger = context.logger,
+                highlightQueries = cssQueries
+            ),
             priority = 350
         )
         context.register(
@@ -156,7 +231,7 @@ class WebPlugin : CosmicPlugin by plugin(
         )
         context.register(
             point = ProjectExtensionPoints.COMMAND_PROVIDER,
-            extension = WebProjectCommandProvider,
+            extension = WebProjectCommandProvider(context),
             priority = 350
         )
         context.register(
@@ -171,26 +246,29 @@ class WebPlugin : CosmicPlugin by plugin(
         )
         context.register(
             point = ProjectExtensionPoints.RUN_CONFIGURATION_PROVIDER,
-            extension = WebRunConfigurationProvider,
+            extension = WebRunConfigurationProvider(context),
             priority = 350
         )
         context.registerSettingsSchema(
             id = "org.cosmicide.plugins.web.settings",
             label = "Web (JS/TS/HTML/CSS)",
-            description = "Configure TypeScript language server, Prettier, and Node package manager"
+            description = "Configure TypeScript/HTML/CSS language servers, Prettier, and Node package manager"
         ) {
             section("Language Server & Formatting") {
                 add(
-                    PluginSettingSpec.Choice(
-                        key = "packageManager",
-                        title = "Package manager",
-                        summary = "Package manager used for Web project tasks and actions",
-                        defaultValue = "npm",
-                        options = listOf(
-                            PluginSettingSpec.ChoiceOption("npm", "npm"),
-                            PluginSettingSpec.ChoiceOption("pnpm", "pnpm"),
-                            PluginSettingSpec.ChoiceOption("yarn", "yarn")
-                        )
+                    PluginSettingSpec.Toggle(
+                        key = "enableLsp",
+                        title = "Enable Web language servers",
+                        summary = "Provide diagnostics, completion, and navigation via TS/HTML/CSS LSPs",
+                        defaultValue = true
+                    )
+                )
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "enableFormatter",
+                        title = "Enable Prettier formatting",
+                        summary = "Format JS, TS, HTML, CSS, and SCSS files with Prettier",
+                        defaultValue = true
                     )
                 )
                 add(
@@ -213,6 +291,29 @@ class WebPlugin : CosmicPlugin by plugin(
                     )
                 )
             }
+            section("Package Manager") {
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "autoDetectPackageManager",
+                        title = "Auto-detect from lockfile",
+                        summary = "Detect pnpm-lock.yaml, yarn.lock, or package-lock.json per project",
+                        defaultValue = true
+                    )
+                )
+                add(
+                    PluginSettingSpec.Choice(
+                        key = "packageManager",
+                        title = "Fallback package manager",
+                        summary = "Default package manager when no lockfile is present",
+                        defaultValue = "npm",
+                        options = listOf(
+                            PluginSettingSpec.ChoiceOption("npm", "npm"),
+                            PluginSettingSpec.ChoiceOption("pnpm", "pnpm"),
+                            PluginSettingSpec.ChoiceOption("yarn", "yarn")
+                        )
+                    )
+                )
+            }
         }
         context.registerStatusBarItem(
             id = "org.cosmicide.plugins.web.statusBar",
@@ -223,7 +324,11 @@ class WebPlugin : CosmicPlugin by plugin(
                     statusContext.activeFile?.extension?.lowercase() in SUPPORTED_FILE_EXTENSIONS
             if (!isWeb) return@registerStatusBarItem kotlinx.coroutines.flow.flowOf(null)
             val pkgName = readPackageJsonName(project.root) ?: project.name
-            context.settings.observeString("packageManager", "npm").map { pm ->
+            combine(
+                context.settings.observeString("packageManager", "npm"),
+                context.settings.observeBoolean("autoDetectPackageManager", true)
+            ) { fallbackPm, autoDetect ->
+                val pm = effectivePackageManager(project.root, fallbackPm, autoDetect)
                 StatusBarItem(
                     id = "web.status",
                     text = "Web · $pkgName ($pm)",
@@ -235,21 +340,22 @@ class WebPlugin : CosmicPlugin by plugin(
                         context.launch {
                             val ui =
                                 context.services.get(IdeServices.USER_INTERACTION) ?: return@launch
+                            val activePm = effectivePackageManager(context, project.root)
                             val scripts = readPackageJsonScripts(project.root)
                             val items = buildList {
                                 add(
                                     QuickPickItem(
                                         "__install",
-                                        "$pm install",
+                                        "$activePm install",
                                         "Install dependencies"
                                     )
                                 )
                                 scripts.forEach { (name, cmd) ->
-                                    add(QuickPickItem(name, "$pm run $name", cmd))
+                                    add(QuickPickItem(name, "$activePm run $name", cmd))
                                 }
                             }
                             val picked = ui.showQuickPick(
-                                title = "$pm Scripts ($pkgName)",
+                                title = "$activePm Scripts ($pkgName)",
                                 items = items,
                                 placeholder = "Select a script…"
                             ) ?: return@launch
@@ -260,7 +366,7 @@ class WebPlugin : CosmicPlugin by plugin(
                             context.services.get(IdeServices.TERMINAL)?.openTerminal(
                                 title = picked.label,
                                 workingDirectory = project.root,
-                                command = pm,
+                                command = activePm,
                                 arguments = args
                             )
                         }
@@ -271,50 +377,51 @@ class WebPlugin : CosmicPlugin by plugin(
         context.registerCommands(
             id = "org.cosmicide.plugins.web.ideCommands",
             displayName = "Web & npm Commands",
-            description = "Run npm install, dev, build, start, and test from the Command Palette",
+            description = "Run install, dev, build, start, and test from the Command Palette",
             priority = 350
         ) { cmdContext ->
             val project = cmdContext.project ?: return@registerCommands emptyList()
             if (!WebProjectTypeProvider.supports(project.root)) return@registerCommands emptyList()
-            val runInTerminal: (String, List<String>) -> Unit = { title, args ->
+            val runInTerminal: (String, List<String>) -> Unit = { titleSuffix, args ->
+                val pm = effectivePackageManager(context, project.root)
                 context.services.get(IdeServices.TERMINAL)?.openTerminal(
-                    title = title,
+                    title = "$pm $titleSuffix",
                     workingDirectory = project.root,
-                    command = "npm",
+                    command = pm,
                     arguments = args
                 )
             }
             listOf(
                 IdeCommand(
                     id = "org.cosmicide.plugins.web.cmd.install",
-                    title = "npm: Install Dependencies",
+                    title = "Web: Install Dependencies",
                     category = "Web",
-                    description = "Run npm install in the project root"
-                ) { runInTerminal("npm install", listOf("install")) },
+                    description = "Install dependencies using active package manager"
+                ) { runInTerminal("install", listOf("install")) },
                 IdeCommand(
                     id = "org.cosmicide.plugins.web.cmd.dev",
-                    title = "npm: Run Dev Server",
+                    title = "Web: Run Dev Server",
                     category = "Web",
-                    description = "Run npm run dev in the project root"
-                ) { runInTerminal("npm run dev", listOf("run", "dev")) },
+                    description = "Run dev script in the project root"
+                ) { runInTerminal("run dev", listOf("run", "dev")) },
                 IdeCommand(
                     id = "org.cosmicide.plugins.web.cmd.build",
-                    title = "npm: Build Project",
+                    title = "Web: Build Project",
                     category = "Web",
-                    description = "Run npm run build in the project root"
-                ) { runInTerminal("npm run build", listOf("run", "build")) },
+                    description = "Run build script in the project root"
+                ) { runInTerminal("run build", listOf("run", "build")) },
                 IdeCommand(
                     id = "org.cosmicide.plugins.web.cmd.start",
-                    title = "npm: Start Server",
+                    title = "Web: Start Server",
                     category = "Web",
-                    description = "Run npm start in the project root"
-                ) { runInTerminal("npm start", listOf("start")) },
+                    description = "Run start script in the project root"
+                ) { runInTerminal("start", listOf("start")) },
                 IdeCommand(
                     id = "org.cosmicide.plugins.web.cmd.test",
-                    title = "npm: Run Tests",
+                    title = "Web: Run Tests",
                     category = "Web",
-                    description = "Run npm test in the project root"
-                ) { runInTerminal("npm test", listOf("test")) }
+                    description = "Run test suite in the project root"
+                ) { runInTerminal("test", listOf("test")) }
             )
         }
 
@@ -328,6 +435,29 @@ class WebPlugin : CosmicPlugin by plugin(
                 ?.bufferedReader()?.use { it.readText() }
             ?: error("Web query $path not found")
     }
+}
+
+private object WebTreeSitterNative {
+    private const val LIBRARY = "web_treesitter"
+
+    init {
+        System.loadLibrary(LIBRARY)
+    }
+
+    @JvmStatic
+    external fun javaScriptLanguagePointer(): Long
+
+    @JvmStatic
+    external fun typeScriptLanguagePointer(): Long
+
+    @JvmStatic
+    external fun tsxLanguagePointer(): Long
+
+    @JvmStatic
+    external fun htmlLanguagePointer(): Long
+
+    @JvmStatic
+    external fun cssLanguagePointer(): Long
 }
 
 private object WebProjectTypeProvider : ProjectTypeProvider {
@@ -505,20 +635,23 @@ private class WebProjectCreationProvider(
     }
 }
 
-private object WebProjectCommandProvider : ProjectCommandProvider {
+private class WebProjectCommandProvider(
+    private val context: PluginContext
+) : ProjectCommandProvider {
     override val id = "org.cosmicide.plugins.web.commands"
-    override val displayName = "npm commands"
-    override val description = "npm install, run dev, run build, run start, and run test commands"
+    override val displayName = "Web package commands"
+    override val description = "install, run dev, run build, start, and test commands"
 
     override fun commands(project: Project): List<ProjectCommand> {
         if (!WebProjectTypeProvider.supports(project.root)) return emptyList()
+        val pm = effectivePackageManager(context, project.root)
 
         return buildList {
             add(
                 ProjectCommand(
                     id = "$id.install",
-                    label = "npm install",
-                    command = "npm install",
+                    label = "$pm install",
+                    command = "$pm install",
                     description = "Install project dependencies",
                     kind = ProjectCommandKind.SYNC
                 )
@@ -526,8 +659,8 @@ private object WebProjectCommandProvider : ProjectCommandProvider {
             add(
                 ProjectCommand(
                     id = "$id.dev",
-                    label = "npm run dev",
-                    command = "npm run dev",
+                    label = "$pm run dev",
+                    command = "$pm run dev",
                     description = "Start local development server",
                     kind = ProjectCommandKind.RUN
                 )
@@ -535,8 +668,8 @@ private object WebProjectCommandProvider : ProjectCommandProvider {
             add(
                 ProjectCommand(
                     id = "$id.build",
-                    label = "npm run build",
-                    command = "npm run build",
+                    label = "$pm run build",
+                    command = "$pm run build",
                     description = "Build project for production",
                     kind = ProjectCommandKind.BUILD
                 )
@@ -544,8 +677,8 @@ private object WebProjectCommandProvider : ProjectCommandProvider {
             add(
                 ProjectCommand(
                     id = "$id.start",
-                    label = "npm start",
-                    command = "npm start",
+                    label = "$pm start",
+                    command = "$pm start",
                     description = "Start production server",
                     kind = ProjectCommandKind.RUN
                 )
@@ -553,8 +686,8 @@ private object WebProjectCommandProvider : ProjectCommandProvider {
             add(
                 ProjectCommand(
                     id = "$id.test",
-                    label = "npm test",
-                    command = "npm test",
+                    label = "$pm test",
+                    command = "$pm test",
                     description = "Run project test suite",
                     kind = ProjectCommandKind.OTHER
                 )
@@ -563,34 +696,37 @@ private object WebProjectCommandProvider : ProjectCommandProvider {
     }
 }
 
-private object WebRunConfigurationProvider : RunConfigurationProvider {
+private class WebRunConfigurationProvider(
+    private val context: PluginContext
+) : RunConfigurationProvider {
     override val id = "org.cosmicide.plugins.web.runConfigs"
-    override val displayName = "npm Run Configurations"
-    override val description = "Run dev, start, and test configurations for npm projects"
+    override val displayName = "Web Run Configurations"
+    override val description = "Run dev, start, and test configurations for Web projects"
 
     override fun supports(project: Project): Boolean = WebProjectTypeProvider.supports(project.root)
 
     override suspend fun configurations(project: Project): List<RunConfiguration> {
         if (!supports(project)) return emptyList()
+        val pm = effectivePackageManager(context, project.root)
         return listOf(
             RunConfiguration(
                 id = "$id.dev",
-                name = "npm run dev",
-                command = "npm run dev",
+                name = "$pm run dev",
+                command = "$pm run dev",
                 workingDirectory = project.root,
                 description = "Start local development server"
             ),
             RunConfiguration(
                 id = "$id.start",
-                name = "npm start",
-                command = "npm start",
+                name = "$pm start",
+                command = "$pm start",
                 workingDirectory = project.root,
                 description = "Start production server"
             ),
             RunConfiguration(
                 id = "$id.test",
-                name = "npm test",
-                command = "npm test",
+                name = "$pm test",
+                command = "$pm test",
                 workingDirectory = project.root,
                 description = "Run project test suite"
             )
@@ -598,28 +734,31 @@ private object WebRunConfigurationProvider : RunConfigurationProvider {
     }
 }
 
-private class WebServerProvider(
+private class WebLspServerProvider(
+    override val id: String,
+    override val displayName: String,
+    private val serverCommand: String,
+    private val supportedExtensions: Set<String>,
     private val processes: ToolProcessService,
     private val context: PluginContext,
     private val logger: PluginLogger,
     private val highlightQueries: Map<String, String>
 ) : LspServerProvider {
-    override val id = "org.cosmicide.plugins.web.lsp"
-    override val displayName = "Web language support"
-    override val description = "JS/TS, CSS, and HTML language support"
+    override val description = "$displayName language server"
     override val priority = 350
 
     override fun supports(request: LspServerRequest): Boolean {
-        return request.extension.lowercase() in SUPPORTED_FILE_EXTENSIONS
+        return context.settings.getBoolean("enableLsp", true) &&
+                request.extension.lowercase() in supportedExtensions
     }
 
     override fun createDefinition(request: LspServerRequest): LspServerDefinition {
         return LspServerDefinition(
             id = id,
-            fileExtensions = SUPPORTED_FILE_EXTENSIONS,
-            displayName = "web",
-            connectionFactory = {
-                WebServerConnection(processes, it, logger)
+            fileExtensions = supportedExtensions,
+            displayName = serverCommand,
+            connectionFactory = { req ->
+                WebServerConnection(serverCommand, processes, req, logger)
             },
             treeSitterHighlightQueries = highlightQueries,
             enableInlayHints = context.settings.getBoolean("enableInlayHints", true),
@@ -637,45 +776,56 @@ private class PrettierFormatterProvider(
     override val displayName = "Prettier"
     override val priority = 300
 
+    private val availabilityCache = ConcurrentHashMap<String, Pair<Long, Boolean>>()
+
     override fun supports(request: EditorFormatterRequest): Boolean =
-        request.file.extension.lowercase() in SUPPORTED_FILE_EXTENSIONS
+        context.settings.getBoolean("enableFormatter", true) &&
+                request.file.extension.lowercase() in SUPPORTED_FILE_EXTENSIONS
 
     override fun format(request: EditorFormatterRequest): EditorFormatterResult = runBlocking {
         formatAsync(request)
     }
 
     override suspend fun formatAsync(request: EditorFormatterRequest): EditorFormatterResult {
+        if (!context.settings.getBoolean("enableFormatter", true)) {
+            return EditorFormatterResult(request.text)
+        }
         val workDir = request.project?.root ?: request.file.parentFile ?: File("/")
-        if (!commands.isCommandAvailable(
-                "prettier",
-                workDir
-            )
-        ) return EditorFormatterResult(request.text)
+        val key = runCatching { workDir.canonicalFile.path }.getOrDefault(workDir.absolutePath)
+        val now = System.currentTimeMillis()
+        val cachedAvail = availabilityCache[key]?.takeIf { now - it.first < 30_000L }?.second
+        val available = cachedAvail ?: commands.isCommandAvailable("prettier", workDir).also {
+            availabilityCache[key] = now to it
+        }
+        if (!available) return EditorFormatterResult(request.text)
+
         val printWidth = context.settings.getInt("prettierPrintWidth", 80)
         val tempFile =
             context.storage.resolveCache("prettier-${System.nanoTime()}.${request.file.extension}")
-        return try {
-            tempFile.parentFile?.mkdirs()
-            tempFile.writeText(request.text)
-            val res = commands.execute(
-                CommandRequest(
-                    command = "prettier",
-                    arguments = listOf(
-                        "--print-width",
-                        printWidth.toString(),
-                        "--write",
-                        tempFile.absolutePath
-                    ),
-                    workingDirectory = workDir
+        return withContext(Dispatchers.IO) {
+            try {
+                tempFile.parentFile?.mkdirs()
+                tempFile.writeText(request.text)
+                val shellCmd = "prettier --print-width $printWidth --stdin-filepath ${
+                    request.file.absolutePath.shellQuote()
+                } < ${tempFile.absolutePath.shellQuote()}"
+                val res = commands.execute(
+                    CommandRequest(
+                        command = "sh",
+                        arguments = listOf("-c", shellCmd),
+                        workingDirectory = workDir
+                    )
                 )
-            )
-            if (res.successful) EditorFormatterResult(tempFile.readText()) else EditorFormatterResult(
-                request.text
-            )
-        } finally {
-            runCatching { tempFile.delete() }
+                if (res.successful) EditorFormatterResult(res.output) else EditorFormatterResult(
+                    request.text
+                )
+            } finally {
+                runCatching { tempFile.delete() }
+            }
         }
     }
+
+    private fun String.shellQuote(): String = "'${replace("'", "'\"'\"'")}'"
 }
 
 private class WebEditorActionProvider(
@@ -710,21 +860,52 @@ private class WebEditorActionProvider(
     }
 }
 
-private fun readPackageJsonName(root: File): String? {
+private data class PackageJsonCacheEntry(
+    val lastModified: Long,
+    val length: Long,
+    val name: String?,
+    val scripts: List<Pair<String, String>>
+)
+
+private val packageJsonCache = ConcurrentHashMap<String, PackageJsonCacheEntry>()
+
+private fun readPackageJsonMeta(root: File): PackageJsonCacheEntry? {
     val pkg = root.resolve("package.json")
     if (!pkg.isFile) return null
-    return runCatching {
-        JSONObject(pkg.readText()).optString("name").takeIf { it.isNotBlank() }
-    }.getOrNull()
+    val key = runCatching { pkg.canonicalFile.path }.getOrDefault(pkg.absolutePath)
+    val mtime = pkg.lastModified()
+    val size = pkg.length()
+    packageJsonCache[key]?.takeIf { it.lastModified == mtime && it.length == size }?.let { return it }
+    val entry = runCatching {
+        val json = JSONObject(pkg.readText())
+        val name = json.optString("name").takeIf { it.isNotBlank() }
+        val scriptsObj = json.optJSONObject("scripts")
+        val scripts = scriptsObj?.keys()?.asSequence()?.map { k -> k to scriptsObj.optString(k) }?.toList().orEmpty()
+        PackageJsonCacheEntry(mtime, size, name, scripts)
+    }.getOrNull() ?: return null
+    packageJsonCache[key] = entry
+    return entry
 }
 
-private fun readPackageJsonScripts(root: File): List<Pair<String, String>> {
-    val pkg = root.resolve("package.json")
-    if (!pkg.isFile) return emptyList()
-    return runCatching {
-        val scriptsObj = JSONObject(pkg.readText()).optJSONObject("scripts") ?: return emptyList()
-        scriptsObj.keys().asSequence().map { key -> key to scriptsObj.optString(key) }.toList()
-    }.getOrDefault(emptyList())
+private fun readPackageJsonName(root: File): String? = readPackageJsonMeta(root)?.name
+
+private fun readPackageJsonScripts(root: File): List<Pair<String, String>> =
+    readPackageJsonMeta(root)?.scripts.orEmpty()
+
+private fun effectivePackageManager(context: PluginContext, root: File): String {
+    val fallback = context.settings.getString("packageManager", "npm")
+    val auto = context.settings.getBoolean("autoDetectPackageManager", true)
+    return effectivePackageManager(root, fallback, auto)
+}
+
+private fun effectivePackageManager(root: File, fallback: String, autoDetect: Boolean): String {
+    if (!autoDetect) return fallback
+    return when {
+        root.resolve("pnpm-lock.yaml").isFile -> "pnpm"
+        root.resolve("yarn.lock").isFile -> "yarn"
+        root.resolve("package-lock.json").isFile -> "npm"
+        else -> fallback
+    }
 }
 
 private class WebProjectTaskProvider(
@@ -736,7 +917,7 @@ private class WebProjectTaskProvider(
     override fun supports(project: Project): Boolean = WebProjectTypeProvider.supports(project.root)
 
     override suspend fun tasks(project: Project): List<ProjectTask> {
-        val pm = context.settings.getString("packageManager", "npm")
+        val pm = effectivePackageManager(context, project.root)
         return buildList {
             add(
                 ProjectTask(
@@ -786,7 +967,7 @@ private class WebProjectActionProvider(
         request: ProjectActionRequest,
         reporter: OperationReporter
     ): ProjectActionResult {
-        val pm = context.settings.getString("packageManager", "npm")
+        val pm = effectivePackageManager(context, request.project.root)
         return when (request.actionId) {
             "install" -> {
                 reporter.report(OperationUpdate("Running $pm install…\n"))
@@ -814,6 +995,7 @@ private class WebProjectActionProvider(
 }
 
 private class WebServerConnection(
+    private val serverCommand: String,
     private val processes: ToolProcessService,
     private val request: LspServerRequest,
     private val logger: PluginLogger
@@ -823,17 +1005,11 @@ private class WebServerConnection(
 
     @Synchronized
     override fun start() {
-        check(process == null) { "web lsp connection has already started" }
+        check(process == null) { "$serverCommand lsp connection has already started" }
         process = processes.start(
             CommandRequest(
-                command = when (request.extension.lowercase()) {
-                    "css", "scss", "less" -> "vscode-css-languageserver"
-                    "html", "htm" -> "vscode-html-languageserver"
-                    else -> "typescript-language-server"
-                },
-                arguments = listOf(
-                    "--stdio"
-                ),
+                command = serverCommand,
+                arguments = listOf("--stdio"),
                 workingDirectory = request.project.root,
                 environment = mapOf(
                     "COSMIC_PROJECT_ROOT" to request.project.root.absolutePath
@@ -842,7 +1018,7 @@ private class WebServerConnection(
             redirectErrorStream = false
         ).also { started ->
             drainStderr(started.errorStream)
-            logger.info("web lsp started for ${request.project.name}")
+            logger.info("$serverCommand started for ${request.project.name}")
         }
     }
 
@@ -905,6 +1081,7 @@ private val INSTALL_COMMAND = """
     pacman -Sy --needed --noconfirm \
         nodejs \
         npm \
+        pnpm \
         yarn \
         typescript \
         typescript-language-server \
@@ -912,19 +1089,8 @@ private val INSTALL_COMMAND = """
         vscode-html-languageserver
 """.trimIndent()
 
-private val SUPPORTED_FILE_EXTENSIONS =
-    setOf(
-        "js",
-        "mjs",
-        "cjs",
-        "jsx",
-        "ts",
-        "mts",
-        "cts",
-        "tsx",
-        "css",
-        "scss",
-        "less",
-        "html",
-        "htm"
-    )
+private val TS_JS_EXTENSIONS = setOf("js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx")
+private val HTML_EXTENSIONS = setOf("html", "htm")
+private val CSS_EXTENSIONS = setOf("css", "scss", "less")
+
+private val SUPPORTED_FILE_EXTENSIONS = TS_JS_EXTENSIONS + HTML_EXTENSIONS + CSS_EXTENSIONS

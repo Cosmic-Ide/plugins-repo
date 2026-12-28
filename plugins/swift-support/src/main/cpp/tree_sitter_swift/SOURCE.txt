@@ -1,0 +1,3 @@
+Repository: https://github.com/alex-pinkus/tree-sitter-swift
+Commit: a8bf5cf40bf3ff4588ebbfe40b71c7df5754681f (main)
+Default branch does not check in src/parser.c; generated with tree-sitter-cli 0.23.2 (`tree-sitter generate --no-bindings`) from the default-branch grammar.js at this commit, matching the upstream publish workflow.

@@ -1,10 +1,11 @@
 {
   "schemaVersion": 1,
   "id": "org.cosmicide.plugins.http",
-  "name": "HTTP & REST API Client (.http / Mobile Insomnia)",
+  "name": "HTTP & REST API Client",
   "version": "1.0.0",
   "author": "Cosmic IDE",
   "description": "Mobile-first REST & GraphQL API client and .http/.rest file runner with inline Send Request lens buttons, environment variables, and formatted JSON response bottom sheets.",
+  "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/http-support",
   "entryClass": "org.cosmicide.plugins.http.HttpPlugin",
   "classPath": [
     "plugin.apk"

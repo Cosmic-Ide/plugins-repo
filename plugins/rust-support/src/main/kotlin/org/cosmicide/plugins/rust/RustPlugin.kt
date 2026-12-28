@@ -1,7 +1,10 @@
 package org.cosmicide.plugins.rust
 
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 import org.cosmicide.command.IdeCommand
 import org.cosmicide.command.registerCommands
 import org.cosmicide.core.editor.completion.CompletionItem
@@ -22,6 +25,7 @@ import org.cosmicide.editor.LspServerDefinition
 import org.cosmicide.editor.LspServerProvider
 import org.cosmicide.editor.LspServerRequest
 import org.cosmicide.editor.TreeSitterGrammarProvider
+import org.cosmicide.editor.registerTreeSitterGrammar
 import org.cosmicide.plugin.api.CosmicPlugin
 import org.cosmicide.plugin.api.ExtensionPoint
 import org.cosmicide.plugin.api.PluginContext
@@ -87,10 +91,19 @@ class RustPlugin : CosmicPlugin by plugin(
         val commandService = context.services.require(IdeServices.COMMAND_EXECUTION)
         val processService = context.services.require(IdeServices.TOOL_PROCESS)
 
-        context.register(
-            point = EditorExtensionPoints.TREE_SITTER_PROVIDER,
-            extension = RustTreeSitterGrammarProvider,
-            priority = 350
+        val rustTreeSitterPointer = runCatching { RustTreeSitterNative.languagePointer() }
+            .onFailure { error ->
+                context.logger.warn("Rust Tree-sitter grammar could not be loaded", error)
+            }
+            .getOrDefault(0L)
+        context.registerTreeSitterGrammar(
+            id = "org.cosmicide.plugins.rust.treesitter",
+            displayName = "Rust Tree-sitter highlighting",
+            languageId = "rust",
+            highlightQuery = RustTreeSitterGrammarProvider.highlightQuery,
+            languagePointer = rustTreeSitterPointer,
+            priority = 350,
+            "rs"
         )
         context.register(
             point = EditorExtensionPoints.LSP_SERVER_PROVIDER,
@@ -138,6 +151,9 @@ class RustPlugin : CosmicPlugin by plugin(
             priority = 350
         )
         context.events.emit("dap.adapter.register", rustDapDescriptor)
+        context.registerDisposable {
+            context.events.emit("dap.adapter.unregister", mapOf("id" to rustDapDescriptor["id"]))
+        }
         context.register(
             point = ProjectExtensionPoints.TYPE_PROVIDER,
             extension = RustProjectTypeProvider,
@@ -150,30 +166,38 @@ class RustPlugin : CosmicPlugin by plugin(
         )
         context.register(
             point = ProjectExtensionPoints.COMMAND_PROVIDER,
-            extension = RustProjectCommandProvider,
+            extension = RustProjectCommandProvider(context),
             priority = 350
         )
         context.register(
             point = ProjectExtensionPoints.RUN_CONFIGURATION_PROVIDER,
-            extension = RustRunConfigurationProvider,
+            extension = RustRunConfigurationProvider(context),
             priority = 350
         )
         context.register(
             point = ProjectExtensionPoints.TASK_PROVIDER,
-            extension = RustProjectTaskProvider,
+            extension = RustProjectTaskProvider(context),
             priority = 350
         )
         context.register(
             point = ProjectExtensionPoints.ACTION_PROVIDER,
-            extension = RustProjectActionProvider(commandService),
+            extension = RustProjectActionProvider(context, commandService),
             priority = 350
         )
         context.registerSettingsSchema(
             id = "org.cosmicide.plugins.rust.settings",
             label = "Rust & Cargo",
-            description = "Configure rust-analyzer check command, inlay hints, and Cargo flags"
+            description = "Configure rust-analyzer check command, formatting, inlay hints, and Cargo flags"
         ) {
             section("rust-analyzer") {
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "enableLsp",
+                        title = "Enable rust-analyzer language server",
+                        summary = "Provide diagnostics, completion, hover, and code actions via rust-analyzer",
+                        defaultValue = true
+                    )
+                )
                 add(
                     PluginSettingSpec.Choice(
                         key = "checkCommand",
@@ -210,6 +234,14 @@ class RustPlugin : CosmicPlugin by plugin(
                         defaultValue = true
                     )
                 )
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "enableFormatter",
+                        title = "Enable rustfmt formatting",
+                        summary = "Format Rust source files with rustfmt",
+                        defaultValue = true
+                    )
+                )
             }
             section("Cargo") {
                 add(
@@ -218,6 +250,15 @@ class RustPlugin : CosmicPlugin by plugin(
                         title = "Cargo offline mode (--offline)",
                         summary = "Run Cargo commands without accessing the network",
                         defaultValue = false
+                    )
+                )
+                add(
+                    PluginSettingSpec.Text(
+                        key = "extraCargoArgs",
+                        title = "Extra Cargo flags",
+                        summary = "Additional CLI arguments passed to Cargo commands (e.g. --all-features)",
+                        defaultValue = "",
+                        placeholder = "--all-features"
                     )
                 )
             }
@@ -258,14 +299,7 @@ class RustPlugin : CosmicPlugin by plugin(
                                 ),
                                 placeholder = "Select a Cargo command…"
                             ) ?: return@launch
-                            val args = buildList {
-                                add(picked.id)
-                                if (context.settings.getBoolean(
-                                        "offlineMode",
-                                        false
-                                    )
-                                ) add("--offline")
-                            }
+                            val args = listOf(picked.id) + cargoConfiguredFlags(context)
                             context.services.get(IdeServices.TERMINAL)?.openTerminal(
                                 title = picked.label,
                                 workingDirectory = project.root,
@@ -334,7 +368,7 @@ class RustPlugin : CosmicPlugin by plugin(
                     title = "Cargo: Run",
                     description = "Build and run the Rust binary",
                     args = listOf("run"),
-                    extraCheck = { it.root.resolve("src/main.rs").isFile }
+                    extraCheck = { rustHasBinaryTarget(it.root) }
                 ),
                 cargoCommand(context, "test", "Cargo: Test", "Run Rust tests", listOf("test"))
             )
@@ -364,12 +398,15 @@ private fun cargoCommand(
     val project = cmdContext.project ?: return@IdeCommand
     val terminal = context.services.get(IdeServices.TERMINAL)
     val ui = context.services.get(IdeServices.USER_INTERACTION)
-    if (terminal?.openTerminal(title, project.root, "cargo", args) != true) {
+    val finalArgs = args + cargoConfiguredFlags(context)
+    if (terminal?.openTerminal(title, project.root, "cargo", finalArgs) != true) {
         ui?.notify("Terminal service unavailable", NotificationSeverity.WARNING)
     }
 }
 
-private object RustRunConfigurationProvider : RunConfigurationProvider {
+private class RustRunConfigurationProvider(
+    private val context: PluginContext
+) : RunConfigurationProvider {
     override val id = "org.cosmicide.plugins.rust.runConfigurations"
     override val displayName = "Cargo run configurations"
     override val description = "Run configurations for Cargo binaries"
@@ -378,12 +415,13 @@ private object RustRunConfigurationProvider : RunConfigurationProvider {
         RustProjectTypeProvider.supports(project.root)
 
     override suspend fun configurations(project: Project): List<RunConfiguration> {
-        if (!project.root.resolve("src/main.rs").isFile) return emptyList()
+        if (!rustHasBinaryTarget(project.root)) return emptyList()
+        val flags = cargoConfiguredFlagsString(context)
         return listOf(
             RunConfiguration(
                 id = "org.cosmicide.plugins.rust.run.cargo",
                 name = "Cargo Run",
-                command = "cargo run",
+                command = "cargo run$flags",
                 workingDirectory = project.root,
                 description = "Build and run the Rust binary",
                 supportsDebug = true
@@ -403,7 +441,8 @@ private class RustAnalyzerProvider(
     override val priority = 350
 
     override fun supports(request: LspServerRequest): Boolean {
-        return request.extension.equals("rs", ignoreCase = true)
+        return context.settings.getBoolean("enableLsp", true) &&
+                request.extension.equals("rs", ignoreCase = true)
     }
 
     override fun createDefinition(request: LspServerRequest): LspServerDefinition {
@@ -436,36 +475,55 @@ private class RustfmtFormatterProvider(
     override val description = "Formats Rust source files with rustfmt"
     override val priority = 300
 
+    private val availabilityCache = ConcurrentHashMap<String, Pair<Long, Boolean>>()
+
     override fun supports(request: EditorFormatterRequest): Boolean =
-        request.file.extension.equals("rs", ignoreCase = true)
+        context.settings.getBoolean("enableFormatter", true) &&
+                request.file.extension.equals("rs", ignoreCase = true)
 
     override fun format(request: EditorFormatterRequest): EditorFormatterResult = runBlocking {
         formatAsync(request)
     }
 
     override suspend fun formatAsync(request: EditorFormatterRequest): EditorFormatterResult {
+        if (!context.settings.getBoolean("enableFormatter", true)) {
+            return EditorFormatterResult(request.text)
+        }
         val workDir = request.project?.root ?: request.file.parentFile ?: File("/")
-        if (!commands.isCommandAvailable(
-                "rustfmt",
-                workDir
-            )
-        ) return EditorFormatterResult(request.text)
+        val key = runCatching { workDir.canonicalFile.path }.getOrDefault(workDir.absolutePath)
+        val now = System.currentTimeMillis()
+        val available = availabilityCache[key]?.takeIf { now - it.first < 30_000L }?.second
+            ?: commands.isCommandAvailable("rustfmt", workDir).also {
+                availabilityCache[key] = now to it
+            }
+        if (!available) return EditorFormatterResult(request.text)
+
+        val edition = cargoPackageEdition(workDir)
         val tempFile = context.storage.resolveCache("rustfmt-${System.nanoTime()}.rs")
-        return try {
-            tempFile.parentFile?.mkdirs()
-            tempFile.writeText(request.text)
-            val res = commands.execute(
-                CommandRequest(
-                    command = "rustfmt",
-                    arguments = listOf("--edition", "2021", tempFile.absolutePath),
-                    workingDirectory = workDir
+        return withContext(Dispatchers.IO) {
+            try {
+                tempFile.parentFile?.mkdirs()
+                tempFile.writeText(request.text)
+                val args = buildList {
+                    if (edition != null) {
+                        add("--edition")
+                        add(edition)
+                    }
+                    add(tempFile.absolutePath)
+                }
+                val res = commands.execute(
+                    CommandRequest(
+                        command = "rustfmt",
+                        arguments = args,
+                        workingDirectory = workDir
+                    )
                 )
-            )
-            if (res.successful) EditorFormatterResult(tempFile.readText()) else EditorFormatterResult(
-                request.text
-            )
-        } finally {
-            runCatching { tempFile.delete() }
+                if (res.successful) EditorFormatterResult(tempFile.readText()) else EditorFormatterResult(
+                    request.text
+                )
+            } finally {
+                runCatching { tempFile.delete() }
+            }
         }
     }
 }
@@ -476,6 +534,38 @@ private fun cargoPackageName(root: File): String? {
     val text = runCatching { toml.readText() }.getOrDefault("")
     return Regex("""(?m)^\s*name\s*=\s*["']([^"']+)["']""").find(text)?.groupValues?.getOrNull(1)
 }
+
+private fun cargoPackageEdition(root: File): String? {
+    val toml = root.resolve("Cargo.toml")
+    if (!toml.isFile) return null
+    val text = runCatching { toml.readText() }.getOrDefault("")
+    return Regex("""(?m)^\s*edition\s*=\s*["']([^"']+)["']""").find(text)?.groupValues?.getOrNull(1)
+}
+
+private fun rustHasBinaryTarget(root: File): Boolean {
+    if (root.resolve("src/main.rs").isFile) return true
+    val binDir = root.resolve("src/bin")
+    if (binDir.isDirectory && binDir.listFiles()?.any { it.isFile && it.extension == "rs" } == true) {
+        return true
+    }
+    val toml = root.resolve("Cargo.toml")
+    if (!toml.isFile) return false
+    val text = runCatching { toml.readText() }.getOrDefault("")
+    return Regex("""(?m)^\s*\[\[bin]]""").containsMatchIn(text)
+}
+
+private fun cargoConfiguredFlags(context: PluginContext): List<String> = buildList {
+    if (context.settings.getBoolean("offlineMode", false)) add("--offline")
+    val extra = context.settings.getString("extraCargoArgs", "").trim()
+    if (extra.isNotEmpty()) addAll(extra.split(Regex("\\s+")))
+}
+
+private fun cargoConfiguredFlagsString(context: PluginContext): String {
+    val flags = cargoConfiguredFlags(context)
+    return if (flags.isEmpty()) "" else flags.joinToString(" ", prefix = " ") { it.rustShellQuote() }
+}
+
+private fun String.rustShellQuote(): String = "'${replace("'", "'\"'\"'")}'"
 
 private class RustEditorActionProvider(
     private val context: PluginContext
@@ -497,14 +587,16 @@ private class RustEditorActionProvider(
                     title = "Cargo Clippy",
                     workingDirectory = ctx.project.root,
                     command = "cargo",
-                    arguments = listOf("clippy")
+                    arguments = listOf("clippy") + cargoConfiguredFlags(context)
                 )
             }
         )
     }
 }
 
-private object RustProjectTaskProvider : ProjectTaskProvider {
+private class RustProjectTaskProvider(
+    private val context: PluginContext
+) : ProjectTaskProvider {
     override val id = "org.cosmicide.plugins.rust.tasks"
     override val displayName = "Cargo Tasks"
     override val description = "Build, test, lint, document, and run Cargo targets"
@@ -512,86 +604,90 @@ private object RustProjectTaskProvider : ProjectTaskProvider {
     override fun supports(project: Project): Boolean =
         RustProjectTypeProvider.supports(project.root)
 
-    override suspend fun tasks(project: Project): List<ProjectTask> = buildList {
-        add(
-            ProjectTask(
-                "$id.check",
-                "Cargo check",
-                "cargo check",
-                "Type-check workspace",
-                "Verification"
-            )
-        )
-        add(
-            ProjectTask(
-                "$id.clippy",
-                "Cargo clippy",
-                "cargo clippy",
-                "Run Clippy lints",
-                "Verification"
-            )
-        )
-        add(ProjectTask("$id.build", "Cargo build", "cargo build", "Compile debug build", "Build"))
-        add(
-            ProjectTask(
-                "$id.buildRelease",
-                "Cargo build --release",
-                "cargo build --release",
-                "Compile optimized release build",
-                "Build"
-            )
-        )
-        if (project.root.resolve("src/main.rs").isFile) {
+    override suspend fun tasks(project: Project): List<ProjectTask> {
+        val flags = cargoConfiguredFlagsString(context)
+        return buildList {
             add(
                 ProjectTask(
-                    "$id.run",
-                    "Cargo run",
-                    "cargo run",
-                    "Build and run default binary",
-                    "Run"
+                    "$id.check",
+                    "Cargo check",
+                    "cargo check$flags",
+                    "Type-check workspace",
+                    "Verification"
+                )
+            )
+            add(
+                ProjectTask(
+                    "$id.clippy",
+                    "Cargo clippy",
+                    "cargo clippy$flags",
+                    "Run Clippy lints",
+                    "Verification"
+                )
+            )
+            add(ProjectTask("$id.build", "Cargo build", "cargo build$flags", "Compile debug build", "Build"))
+            add(
+                ProjectTask(
+                    "$id.buildRelease",
+                    "Cargo build --release",
+                    "cargo build --release$flags",
+                    "Compile optimized release build",
+                    "Build"
+                )
+            )
+            if (rustHasBinaryTarget(project.root)) {
+                add(
+                    ProjectTask(
+                        "$id.run",
+                        "Cargo run",
+                        "cargo run$flags",
+                        "Build and run default binary",
+                        "Run"
+                    )
+                )
+            }
+            add(
+                ProjectTask(
+                    "$id.test",
+                    "Cargo test",
+                    "cargo test$flags",
+                    "Run all unit and integration tests",
+                    "Verification"
+                )
+            )
+            add(
+                ProjectTask(
+                    "$id.fmt",
+                    "Cargo fmt",
+                    "cargo fmt",
+                    "Format all Rust sources",
+                    "Formatting"
+                )
+            )
+            add(
+                ProjectTask(
+                    "$id.doc",
+                    "Cargo doc",
+                    "cargo doc --no-deps$flags",
+                    "Build documentation",
+                    "Documentation"
+                )
+            )
+            add(
+                ProjectTask(
+                    "$id.clean",
+                    "Cargo clean",
+                    "cargo clean",
+                    "Remove target directory",
+                    "Lifecycle"
                 )
             )
         }
-        add(
-            ProjectTask(
-                "$id.test",
-                "Cargo test",
-                "cargo test",
-                "Run all unit and integration tests",
-                "Verification"
-            )
-        )
-        add(
-            ProjectTask(
-                "$id.fmt",
-                "Cargo fmt",
-                "cargo fmt",
-                "Format all Rust sources",
-                "Formatting"
-            )
-        )
-        add(
-            ProjectTask(
-                "$id.doc",
-                "Cargo doc",
-                "cargo doc --no-deps",
-                "Build documentation",
-                "Documentation"
-            )
-        )
-        add(
-            ProjectTask(
-                "$id.clean",
-                "Cargo clean",
-                "cargo clean",
-                "Remove target directory",
-                "Lifecycle"
-            )
-        )
     }
 }
 
 private class RustProjectActionProvider(
+    private val context: PluginContext,
     private val commands: CommandExecutionService
 ) : ProjectActionProvider {
     override val id = "org.cosmicide.plugins.rust.actions"
@@ -615,9 +711,10 @@ private class RustProjectActionProvider(
     ): ProjectActionResult {
         val cmd = request.actionId
         require(cmd == "update" || cmd == "clean") { "Unsupported Cargo action: $cmd" }
-        reporter.report(OperationUpdate("Running cargo $cmd…\n"))
+        val args = if (cmd == "update") listOf(cmd) + cargoConfiguredFlags(context) else listOf(cmd)
+        reporter.report(OperationUpdate("Running cargo ${args.joinToString(" ")}…\n"))
         val res =
-            commands.execute(CommandRequest("cargo", listOf(cmd), request.project.root)) { chunk ->
+            commands.execute(CommandRequest("cargo", args, request.project.root)) { chunk ->
                 reporter.report(OperationUpdate(chunk, kind = OperationMessageKind.OUTPUT))
             }
         check(res.successful) { "cargo $cmd failed (${res.exitCode})" }
@@ -705,6 +802,17 @@ private object CargoTomlHoverProvider : HoverProvider {
         val key = line.trim('[', ']').substringBefore('=').trim().lowercase()
         return docs[key]
     }
+}
+
+private object RustTreeSitterNative {
+    private const val LIBRARY = "rust_treesitter"
+
+    init {
+        System.loadLibrary(LIBRARY)
+    }
+
+    @JvmStatic
+    external fun languagePointer(): Long
 }
 
 private object RustTreeSitterGrammarProvider : TreeSitterGrammarProvider {
@@ -887,20 +995,23 @@ private class RustProjectCreationProvider(
     }
 }
 
-private object RustProjectCommandProvider : ProjectCommandProvider {
+private class RustProjectCommandProvider(
+    private val context: PluginContext
+) : ProjectCommandProvider {
     override val id = "org.cosmicide.plugins.rust.commands"
     override val displayName = "Cargo commands"
     override val description = "Cargo fetch, check, build, run, and test commands"
 
     override fun commands(project: Project): List<ProjectCommand> {
         if (!RustProjectTypeProvider.supports(project.root)) return emptyList()
+        val flags = cargoConfiguredFlagsString(context)
 
         return buildList {
             add(
                 ProjectCommand(
                     id = "$id.fetch",
                     label = "Cargo fetch",
-                    command = "cargo fetch",
+                    command = "cargo fetch$flags",
                     description = "Download Cargo dependencies",
                     kind = ProjectCommandKind.SYNC
                 )
@@ -909,7 +1020,7 @@ private object RustProjectCommandProvider : ProjectCommandProvider {
                 ProjectCommand(
                     id = "$id.check",
                     label = "Cargo check",
-                    command = "cargo check",
+                    command = "cargo check$flags",
                     description = "Type-check the Rust project",
                     kind = ProjectCommandKind.BUILD
                 )
@@ -918,17 +1029,17 @@ private object RustProjectCommandProvider : ProjectCommandProvider {
                 ProjectCommand(
                     id = "$id.build",
                     label = "Cargo build",
-                    command = "cargo build",
+                    command = "cargo build$flags",
                     description = "Build the Rust project",
                     kind = ProjectCommandKind.BUILD
                 )
             )
-            if (project.root.resolve("src/main.rs").isFile) {
+            if (rustHasBinaryTarget(project.root)) {
                 add(
                     ProjectCommand(
                         id = "$id.run",
                         label = "Cargo run",
-                        command = "cargo run",
+                        command = "cargo run$flags",
                         description = "Build and run the Rust binary",
                         kind = ProjectCommandKind.RUN
                     )
@@ -938,7 +1049,7 @@ private object RustProjectCommandProvider : ProjectCommandProvider {
                 ProjectCommand(
                     id = "$id.test",
                     label = "Cargo test",
-                    command = "cargo test",
+                    command = "cargo test$flags",
                     description = "Run Rust tests",
                     kind = ProjectCommandKind.OTHER
                 )

@@ -14,71 +14,50 @@ in the repository index and the plugin's bundled `plugin.json` metadata.
 
 ## Included plugins
 
-- **Rust Support** — rust-analyzer LSP integration, Cargo project creation/detection, and Cargo
-  project commands.
-- **Clangd Support** — clangd code intelligence for C, C++, Objective-C, Objective-C++, and CUDA.
-- **CMake Support** — CMake project creation/detection and configure, build, run, test, install,
-  and clean commands.
-- **Gradle Support** — Gradle project creation/detection, runnable applications, and comprehensive
-  build, test, and task workflows for Java, Kotlin, Groovy, and Scala projects.
-- **Maven Support** — Apache archetypes for Java quickstart, simple JAR, and web projects, a curated
-  multi-module template, common commands, and a searchable Maven goal picker
-- **Ant Support** — Java project creation, automatic `build.xml` detection, standard build commands,
-  and searchable Ant target workflows
-- **Zig Support** — ZLS code intelligence, Zig executable project creation, `build.zig` detection,
-  and Zig build, run, and test workflows
-- **Diff Support** — TextMate syntax highlighting and GitHub-style previews for unified diff and
-  patch files
-- **Scala Support** — Metals code intelligence, sbt application and library templates, build
-  commands, and searchable tasks across common Scala build tools
-  lifecycle, dependency, plugin-goal, and run commands.
-- **Swift Support** — sourcekit-lsp code intelligence, Package.swift project creation/detection,
-  swiftly toolchain management, and Swift Package Manager build, run, and test workflows.
+### Languages & Runtimes
+- **Clangd Support** — `clangd` code intelligence and `clang-format` for C, C++, Objective-C, Objective-C++, and CUDA.
+- **Rust Support** — `rust-analyzer` LSP, `rustfmt`, Cargo project creation/detection, and Cargo run/test/clippy workflows.
+- **Go Support** — `gopls` LSP, `go.mod`/`go.work` detection, `gofmt`/`gofumpt` formatting, and Go run/test/build/tidy commands.
+- **Zig Support** — ZLS code intelligence, TextMate highlighting, `zig fmt`, `build.zig` detection, and Zig build/run/test workflows.
+- **Swift Support** — `sourcekit-lsp` intelligence, `swift-format`, `Package.swift` templates/detection, and `swiftly` toolchain management.
+- **Java Support** — Eclipse JDT.LS with optional Lombok support, Java DAP debugger bridge, and runnable class detection.
+- **Kotlin Support** — Standalone JetBrains Kotlin LSP with configurable JVM target and Gradle/Kotlin workflows.
+- **Scala Support** — Metals code intelligence, sbt templates, and searchable tasks across sbt, Mill, Gradle, Maven, and Scala CLI.
+- **Python Support** — `python-lsp-server`, Ruff formatting/linting, `debugpy`/`bdb` debugging, `.venv` management, and pytest workflows.
+- **Dart Support** — Dart Analysis Server, `dart format`, Dart DAP adapter, `pubspec.yaml` snippets, and Pub workflows.
+- **Flutter Support** — Flutter app/module/plugin templates, build mode/device/flavor configuration, and auto `pub get` on save.
+- **Web Support** — TypeScript/JavaScript, HTML, and CSS language servers, Prettier formatting, and npm/pnpm/yarn/bun script discovery.
+- **Vue Support** — Vue SFC Tree-sitter highlighting, `vue-language-server` (`tsdk` configurable), snippets, and Vite dev/build tasks.
+- **Bun Support** — Bun script discovery, Vite/React scaffolding, package scripts, and Bun runtime/test commands.
+- **Gleam Support** — `gleam lsp`, `gleam format`, Erlang/JavaScript target configuration, and Hex package commands.
+- **Lua Support** — LuaLS, StyLua formatter (with `stylua.toml` support), Luacheck linting, LuaRocks, and DAP integration.
+- **JSON Support** — `vscode-json-languageserver`, built-in JSON/JSONC formatting, key sorting, minification, folding, and syntax validation.
+- **Markdown Support** — `markdown-oxide` LSP, TOC generation, section/fence folding, word count status bar, and relative link checking.
 
-## Language Support
+### Build Systems, VCS & Tools
+- **AI Coding Agent** — BYOK streaming LLM chat & agent mode (OpenAI, Anthropic, Gemini, OpenRouter, Ollama, custom OpenAI-compatible) plus external CLI agent runner (Antigravity, Claude Code, Gemini CLI, Codex, OpenCode) via ACP, pre-wired to Cosmic IDE's MCP server and connected external MCP servers.
+- **Git Support** — Full-featured interactive Git panel UI (staging, hunks/files, commit/amend, branches, tags, remotes, fetch/pull/push, rebase, merge, cherry-pick, stash, log, reset), gutter/status-bar indicators, blame annotations, merge conflict CodeLens actions, and `.gitignore` templates.
+- **Gradle Support** — Gradle wrapper/offline/cache controls, project creation, task sync, and Java/Kotlin run target discovery.
+- **Maven Support** — Apache archetypes, multi-module template, profile/settings.xml customization, lifecycle goals, and run targets.
+- **Ant Support** — Java `build.xml` templates, configurable buildfile/flags, and cached Ant target discovery.
+- **CMake Support** — CMake/Ninja/Make configure flags, compiler selection, `compile_commands.json` generation for clangd, build/run/test targets.
+- **Android Support** — Android SDK/ADB integration, APK/bundle build & install actions, logcat, and emulator workflows.
+- **DAP Debugger** — Built-in Debug Adapter Protocol panel UI, breakpoints/watches/call-stack/variables views, and multi-language adapter registry.
+- **Diff Support** — TextMate syntax highlighting and GitHub-style rich HTML previews for unified diff and patch files.
+- **HTTP Client** — `.http`/`.rest` request execution, response inspector, environment variable files (`http-client.env.json`), and cURL import/export.
+- **VNC Viewer** — Integrated VNC client panel UI with multi-profile manager, scaling/quality controls, and on-device display sessions.
 
-The Cosmic IDE plugins provide support for the following languages:
+## Toolchain Setup Notes
 
-| Language                   | LSP/Intelligence  | Project System                   | Build Tools                         |
-|----------------------------|-------------------|----------------------------------|-------------------------------------|
-| **C/C++/Objective-C/CUDA** | clangd            | CMake                            | CMake, Make                         |
-| **Ant**                    | (via Java LSP)    | build.xml                        | Ant                                 |
-| **Zig**                    | ZLS               | build.zig                        | Zig                                 |
-| **Gleam**                  | gleam lsp         | gleam.toml                       | Gleam                               |
-| **Go**                     | gopls (built-in)  | go.mod                           | Go                                  |
-| **Groovy**                 | (via Java LSP)    | build.gradle                     | Gradle                              |
-| **Java**                   | (various)         | build.gradle, pom.xml            | Gradle, Maven                       |
-| **Kotlin**                 | (via Java LSP)    | build.gradle                     | Gradle                              |
-| **Lua**                    | LuaLS             | .luarc.json                      | Lua, LuaRocks                       |
-| **Python**                 | python-lsp-server | pyproject.toml, setup.py         | pytest, Ruff, pip                   |
-| **Rust**                   | rust-analyzer     | Cargo.toml                       | Cargo                               |
-| **Scala**                  | Metals            | build.sbt, build.gradle, pom.xml | sbt, Mill, Gradle, Maven, Scala CLI |
-| **Swift**                  | sourcekit-lsp     | Package.swift                    | Swift Package Manager               |
-| **Diff/Patch**             | —                 | `.diff`, `.patch`                | —                                   |
+Setup actions run only after the user confirms the terminal handoff:
+- **Git Support** installs `git`, `openssh`, and `git-delta`.
+- **Rust Support** installs `rust`, `rust-analyzer`, and `gcc`.
+- **Clangd Support** installs `clang`; **CMake Support** remains independent, installs `cmake` and `make`, and exports `compile_commands.json` for `clangd`.
+- **Gradle Support**, **Maven Support**, **Ant Support**, **Java Support**, and **Scala Support** install their respective JDKs/build tools via pacman or non-interactive SDKMAN/Coursier.
+- **Kotlin Support** downloads the standalone JetBrains Kotlin LSP bundle.
+- **Diff Support** provides syntax highlighting and rich diff previews without requiring an external LSP.
 
-### Notes:
-- **Java/Kotlin/Groovy** in Gradle projects use the Gradle plugin for build integration
-- **Scala** has the most comprehensive build tool support across multiple systems
-- **C/C++** requires CMake Support for project management and clangd for code intelligence
-
-On its first install, Cosmic offers to open an interactive terminal running:
-
-```sh
-pacman -Sy --needed rust rust-analyzer gcc
-```
-
-The package command runs only after the user confirms the terminal handoff.
-It is declared by `RustPlugin.setupActions`, keeping environment setup separate from the Cargo
-project creation form.
-
-Clangd Support installs the `clang` package. CMake Support remains independent and installs
-`cmake` and `make`; its configure commands export `compile_commands.json` for clangd.
-Gradle Support installs `gradle` and uses Cosmic IDE's selected JDK.
-Maven Support installs `maven` and uses Cosmic IDE's selected JDK.
-Ant Support installs Java and `ant` with SDKMAN.
-Diff Support provides syntax highlighting and preview rendering without an LSP.
-
-## Build
+## Build & Package
 
 The plugin build compiles against the sibling Cosmic IDE checkout without packaging Cosmic's API
 classes into the plugin APK:
@@ -87,7 +66,10 @@ classes into the plugin APK:
 ./gradlew :plugins:rust-support:packageProdReleasePlugin
 ```
 
-The installable ZIP is written below `artifacts/`. Update its SHA-256 in `plugins.json` whenever
-the bundle changes.
+Package all plugins and refresh SHA-256 checksums in `plugins.json`:
 
-Plugin bundles contain a `plugin.json` manifest and one loadable artifact named `plugin.apk`.
+```sh
+./gradlew packageProdReleasePlugin
+```
+
+The installable ZIPs are written under `artifacts/` with updated `plugins.json` metadata. Each bundle contains `plugin.json` and a loadable `plugin.apk`.

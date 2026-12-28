@@ -1,0 +1,7 @@
+Generated HTML Tree-sitter parser.
+Repository: https://github.com/tree-sitter/tree-sitter-html
+Default branch: master
+Commit: 73a3947324f6efddf9e17c0ea58d454843590cc0
+Symbol: tree_sitter_html
+Source path: src
+Note: tag.h is vendored from src/ because scanner.c includes it.

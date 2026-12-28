@@ -7,6 +7,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -62,6 +63,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalDensity
@@ -76,9 +78,11 @@ import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.cosmicide.core.editor.state.EditorState
 import org.cosmicide.editor.CustomEditorTabProvider
 import org.cosmicide.editor.EditorPreviewPresentation
@@ -176,15 +180,14 @@ private fun HttpFileInlineLensOverlay(
     project: Project,
     file: File
 ) {
-    val contentVersion = editor.contentVersion
     val scrollY = editor.scrollY
     val lineHeight = editor.lineMetrics?.lineHeight ?: 0f
     val density = LocalDensity.current
 
-    val parsedDoc = remember(file.absolutePath, contentVersion) {
-        val text = editor.buffer.getText()
-        HttpSessionManager.updateParsedDocument(file, text)
-    }
+    val parsedDocuments by HttpSessionManager.parsedDocumentsFlow.collectAsState()
+    val canonicalPath = remember(file.absolutePath) { HttpSessionManager.canonicalKey(file) }
+    val parsedDoc = parsedDocuments[canonicalPath]
+        ?: remember(canonicalPath) { HttpSessionManager.getParsedDocument(file) }
 
     val responseByLine by HttpSessionManager.responseByLine.collectAsState()
     val isSending by HttpSessionManager.isSending.collectAsState()
@@ -195,17 +198,17 @@ private fun HttpFileInlineLensOverlay(
 
     val topEditorStatusOffsetPx = with(density) { 26.dp.toPx() }
     val rightMarginDp = 12.dp
-    val canonicalPath = remember(file.absolutePath) { HttpSessionManager.canonicalKey(file) }
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val maxY = constraints.maxHeight.toFloat()
         // Floating CodeLens "▶ Send" pill for every visible request in the .http file
-        if (lineHeight > 0f && HttpSessionManager.showInlineSendLenses) {
+        if (lineHeight > 0f && HttpSessionManager.showInlineSendLenses && parsedDoc != null) {
             for (req in parsedDoc.requests) {
                 if (editor.foldingModel.isPhysicalLineHidden(req.requestLine)) continue
                 val visualLine = editor.foldingModel.physicalToVisual(req.requestLine)
                 val lineY = topEditorStatusOffsetPx + visualLine * lineHeight - scrollY
 
-                if (lineY >= topEditorStatusOffsetPx - lineHeight * 0.5f && lineY <= 2400f) {
+                if (lineY >= topEditorStatusOffsetPx - lineHeight * 0.5f && lineY <= maxY) {
                     val lineKey = "$canonicalPath:${req.requestLine}"
                     val lastResponseForReq = responseByLine[lineKey]
                     val isThisRunning = isSending && sendingRequestId == req.id
@@ -223,6 +226,7 @@ private fun HttpFileInlineLensOverlay(
                                 response = lastResponseForReq,
                                 onClick = {
                                     HttpSessionManager.updateActiveRequest(req)
+                                    HttpSessionManager.selectResponse(lastResponseForReq)
                                     HttpSessionManager.showResponseBottomSheet = true
                                 }
                             )
@@ -287,7 +291,7 @@ private fun HttpFileInlineLensOverlay(
                 }
 
                 Text(
-                    text = "${parsedDoc.requests.size} reqs",
+                    text = "${parsedDoc?.requests?.size ?: 0} reqs",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -517,24 +521,19 @@ object HttpPluginScreenProvider : PluginScreenProvider {
         }
         MobileWorkspace(
             project = project,
-            boundHttpFile = activeFile?.takeIf { HttpFileParser.isHttpFile(it) }
+            boundHttpFile = activeFile?.takeIf { HttpFileParser.isHttpFile(it) },
+            hostBottomSheet = true
         )
     }
 }
 
-/**
- * Mobile-Optimized UI:
- * - Top mode switcher:
- *   1. "Composer" (Visual touch-friendly HTTP builder with Method pills, URL touch chips, Params, Auth, Headers, JSON/GraphQL/Form Body)
- *   2. ".http Requests" (All requests parsed from the active `.http` file or project `.http` files, with 1-tap Send)
- *   3. "Environments" (`{{baseUrl}}`, `{{token}}` key-value manager for dev / local / prod)
- *   4. "History" (Recent requests with status codes, latency, and 1-tap replay)
- */
 @Composable
 fun MobileWorkspace(
     project: Project?,
-    boundHttpFile: File?
+    boundHttpFile: File?,
+    hostBottomSheet: Boolean = false
 ) {
+    val scope = rememberCoroutineScope()
     var topSection by remember { mutableIntStateOf(if (boundHttpFile != null) 1 else 0) }
     val sectionTitles = listOf("Composer", ".http File", "Environments", "History")
 
@@ -608,9 +607,12 @@ fun MobileWorkspace(
                             if (project != null && boundHttpFile == null) {
                                 TextButton(
                                     onClick = {
-                                        val sampleFile =
-                                            HttpSessionManager.ensureSampleHttpFile(project)
-                                        HttpTabManager.openFileInEditor(sampleFile)
+                                        scope.launch {
+                                            val sampleFile = withContext(Dispatchers.IO) {
+                                                HttpSessionManager.ensureSampleHttpFile(project)
+                                            }
+                                            HttpTabManager.openFileInEditor(sampleFile)
+                                        }
                                     },
                                     contentPadding = PaddingValues(
                                         horizontal = 8.dp,
@@ -682,7 +684,7 @@ fun MobileWorkspace(
             }
         }
 
-        if (HttpSessionManager.showResponseBottomSheet) {
+        if (hostBottomSheet && HttpSessionManager.showResponseBottomSheet) {
             HttpResponseBottomSheet(
                 response = latestResponse,
                 isLoading = isSending,
@@ -816,50 +818,59 @@ private fun RequestComposerView(
                     Text(
                         text = "▶ Send",
                         fontWeight = FontWeight.Bold,
-                        color = Color.Black
+                        color = MaterialTheme.colorScheme.surface
                     )
                 }
             }
         }
 
-        // 3. Touch-friendly URL snippet insertion chips (avoids typing punctuation on mobile keyboard)
+        // 3. Collapsible URL snippet helpers (keeps mobile composer calm by default)
+        var showUrlSnippets by remember { mutableStateOf(false) }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            val urlSnippets = listOf(
-                "{{baseUrl}}/",
-                "https://",
-                "http://localhost:8080/",
-                "http://10.0.2.2:8080/",
-                "/api/v1/",
-                "?page=1&limit=20",
-                $$"{{$uuid}}"
+            FilterChip(
+                selected = showUrlSnippets,
+                onClick = { showUrlSnippets = !showUrlSnippets },
+                label = { Text("Snippets", style = MaterialTheme.typography.labelSmall) }
             )
-            urlSnippets.forEach { snippet ->
-                AssistChip(
-                    onClick = {
-                        val updated =
-                            if (snippet.startsWith("http") || snippet.startsWith("{{baseUrl}}")) {
-                                val pathPart = req.url
-                                    .removePrefix("https://")
-                                    .removePrefix("http://")
-                                    .substringAfter("/", "")
-                                if (pathPart.isNotEmpty()) "$snippet$pathPart" else snippet
-                            } else {
-                                req.url + snippet
-                            }
-                        HttpSessionManager.updateActiveRequest(req.copy(url = updated))
-                    },
-                    label = {
-                        Text(
-                            text = snippet,
-                            style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 11.sp)
-                        )
-                    }
+            if (showUrlSnippets) {
+                val urlSnippets = listOf(
+                    "{{baseUrl}}/",
+                    "https://",
+                    "http://localhost:8080/",
+                    "http://10.0.2.2:8080/",
+                    "/api/v1/",
+                    "?page=1&limit=20",
+                    $$"{{$uuid}}"
                 )
+                urlSnippets.forEach { snippet ->
+                    AssistChip(
+                        onClick = {
+                            val updated =
+                                if (snippet.startsWith("http") || snippet.startsWith("{{baseUrl}}")) {
+                                    val pathPart = req.url
+                                        .removePrefix("https://")
+                                        .removePrefix("http://")
+                                        .substringAfter("/", "")
+                                    if (pathPart.isNotEmpty()) "$snippet$pathPart" else snippet
+                                } else {
+                                    req.url + snippet
+                                }
+                            HttpSessionManager.updateActiveRequest(req.copy(url = updated))
+                        },
+                        label = {
+                            Text(
+                                text = snippet,
+                                style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 11.sp)
+                            )
+                        }
+                    )
+                }
             }
         }
 
@@ -1136,6 +1147,18 @@ private fun AuthEditor(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Checkbox(
+                        checked = auth.apiKeyInQuery,
+                        onCheckedChange = { checked ->
+                            onUpdate(req.copy(auth = auth.copy(apiKeyInQuery = checked)))
+                        }
+                    )
+                    Text(
+                        text = "Pass API key as query parameter instead of header",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
             }
         }
     }
@@ -1308,13 +1331,34 @@ private fun BodyEditor(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = 140.dp, max = 320.dp),
-                placeholder = { Text("{\n  \"key\": \"value\"\n}") },
+                placeholder = {
+                    Text(
+                        if (req.bodyType == HttpBodyType.GRAPHQL) "query { viewer { login } }"
+                        else "{\n  \"key\": \"value\"\n}"
+                    )
+                },
                 textStyle = TextStyle(
                     fontFamily = FontFamily.Monospace,
                     fontSize = 12.sp,
                     lineHeight = 18.sp
                 )
             )
+            if (req.bodyType == HttpBodyType.GRAPHQL) {
+                OutlinedTextField(
+                    value = req.graphqlVariables,
+                    onValueChange = { onUpdate(req.copy(graphqlVariables = it)) },
+                    label = { Text("GraphQL Variables (JSON)") },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 80.dp, max = 180.dp),
+                    placeholder = { Text("{\"id\": 1}") },
+                    textStyle = TextStyle(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp
+                    )
+                )
+            }
         } else {
             Text(
                 text = "This request has no body payload. Select JSON, Form, GraphQL, or Raw above to attach a payload.",
@@ -1340,9 +1384,16 @@ private fun HttpFileCollectionView(
     val responseByLine by HttpSessionManager.responseByLine.collectAsState()
     val isSending by HttpSessionManager.isSending.collectAsState()
     val sendingRequestId by HttpSessionManager.sendingRequestId.collectAsState()
+    val scope = rememberCoroutineScope()
 
-    val discoveredFiles =
-        remember(project?.root?.absolutePath, boundHttpFile?.absolutePath, parsedDocuments.size) {
+    var discoveredFiles by remember(boundHttpFile?.absolutePath) {
+        mutableStateOf(
+            if (boundHttpFile != null && boundHttpFile.exists()) listOf(boundHttpFile) else emptyList()
+        )
+    }
+
+    LaunchedEffect(project?.root?.absolutePath, boundHttpFile?.absolutePath, parsedDocuments.size) {
+        val found = withContext(Dispatchers.IO) {
             val list = mutableListOf<File>()
             if (boundHttpFile != null && boundHttpFile.exists()) {
                 list.add(boundHttpFile)
@@ -1355,18 +1406,21 @@ private fun HttpFileCollectionView(
             }
             list
         }
+        discoveredFiles = found
+    }
 
     var selectedFile by remember(boundHttpFile?.absolutePath, discoveredFiles.size) {
         mutableStateOf(boundHttpFile ?: discoveredFiles.firstOrNull())
     }
 
     val parsedDoc = remember(selectedFile?.absolutePath, parsedDocuments) {
-        selectedFile?.let { HttpSessionManager.getParsedDocument(it) }
+        selectedFile?.let { parsedDocuments[HttpSessionManager.canonicalKey(it)] }
     }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
@@ -1387,9 +1441,13 @@ private fun HttpFileCollectionView(
             if (project != null) {
                 AssistChip(
                     onClick = {
-                        val created = HttpSessionManager.ensureSampleHttpFile(project)
-                        selectedFile = created
-                        HttpTabManager.openFileInEditor(created)
+                        scope.launch {
+                            val created = withContext(Dispatchers.IO) {
+                                HttpSessionManager.ensureSampleHttpFile(project)
+                            }
+                            selectedFile = created
+                            HttpTabManager.openFileInEditor(created)
+                        }
                     },
                     label = {
                         Text(
@@ -1607,6 +1665,7 @@ private fun EnvironmentsManagerView(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
@@ -1776,11 +1835,20 @@ private fun RequestHistoryView(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         } else {
-            Text(
-                text = "Recent Responses (${history.size})",
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Bold
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Recent Responses (${history.size})",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold
+                )
+                TextButton(onClick = { HttpSessionManager.clearHistory() }) {
+                    Text("Clear History", style = MaterialTheme.typography.labelSmall)
+                }
+            }
 
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
@@ -1791,6 +1859,7 @@ private fun RequestHistoryView(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable {
+                                HttpSessionManager.selectResponse(item)
                                 HttpSessionManager.showResponseBottomSheet = true
                             },
                         colors = CardDefaults.cardColors(
@@ -1840,13 +1909,13 @@ private fun RequestHistoryView(
                                 )
                                 TextButton(
                                     onClick = {
-                                        onReplayInComposer(
-                                            HttpRequestSpec(
+                                        val savedSpec = HttpSessionManager.getRequestForHistory(item.id)
+                                            ?: HttpRequestSpec(
                                                 name = item.requestName,
                                                 method = item.method,
                                                 url = item.resolvedUrl
                                             )
-                                        )
+                                        onReplayInComposer(savedSpec)
                                     }
                                 ) {
                                     Text("Edit", style = MaterialTheme.typography.labelSmall)
@@ -2086,20 +2155,23 @@ fun HttpResponseBottomSheet(
 
                         Spacer(modifier = Modifier.height(6.dp))
 
-                        val displayedBody = remember(
-                            response.prettyBody,
-                            response.rawBody,
-                            prettyFormat,
-                            searchFilter
-                        ) {
-                            val base = if (prettyFormat) response.prettyBody else response.rawBody
-                            if (searchFilter.isBlank()) {
-                                base
-                            } else {
-                                base.lines()
-                                    .filter { it.contains(searchFilter, ignoreCase = true) }
-                                    .joinToString("\n")
-                                    .ifEmpty { "// No lines matching \"$searchFilter\"" }
+                        val isDarkTheme = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+                        var renderedLines by remember(response.id, prettyFormat) {
+                            mutableStateOf<List<AnnotatedString>>(emptyList())
+                        }
+                        LaunchedEffect(response.prettyBody, response.rawBody, response.isJson, prettyFormat, searchFilter, isDarkTheme) {
+                            renderedLines = withContext(Dispatchers.Default) {
+                                val base = if (prettyFormat) response.prettyBody else response.rawBody
+                                val filtered = if (searchFilter.isBlank()) {
+                                    base.lines()
+                                } else {
+                                    base.lines()
+                                        .filter { it.contains(searchFilter, ignoreCase = true) }
+                                        .ifEmpty { listOf("// No lines matching \"$searchFilter\"") }
+                                }
+                                filtered.map { line ->
+                                    if (response.isJson) highlightJsonLine(line, isDark = isDarkTheme) else AnnotatedString(line)
+                                }
                             }
                         }
 
@@ -2111,37 +2183,32 @@ fun HttpResponseBottomSheet(
                             color = MaterialTheme.colorScheme.surfaceContainerLowest,
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                         ) {
-                            val lines = remember(displayedBody) { displayedBody.lines() }
-                            SelectionContainer {
-                                LazyColumn(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .padding(10.dp),
-                                    verticalArrangement = Arrangement.spacedBy(2.dp)
-                                ) {
-                                    itemsIndexed(lines) { index, line ->
-                                        Row(modifier = Modifier.fillMaxWidth()) {
-                                            Text(
-                                                text = "${index + 1}".padStart(3, ' ') + "  ",
-                                                style = TextStyle(
-                                                    fontFamily = FontFamily.Monospace,
-                                                    fontSize = 11.sp,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(
-                                                        alpha = 0.5f
-                                                    )
+                            LazyColumn(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                itemsIndexed(renderedLines) { index, lineText ->
+                                    Row(modifier = Modifier.fillMaxWidth()) {
+                                        Text(
+                                            text = "${index + 1}".padStart(3, ' ') + "  ",
+                                            style = TextStyle(
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 11.sp,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(
+                                                    alpha = 0.5f
                                                 )
                                             )
-                                            Text(
-                                                text = if (response.isJson) highlightJsonLine(line) else AnnotatedString(
-                                                    line
-                                                ),
-                                                style = TextStyle(
-                                                    fontFamily = FontFamily.Monospace,
-                                                    fontSize = 12.sp,
-                                                    lineHeight = 17.sp
-                                                )
+                                        )
+                                        Text(
+                                            text = lineText,
+                                            style = TextStyle(
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 12.sp,
+                                                lineHeight = 17.sp
                                             )
-                                        }
+                                        )
                                     }
                                 }
                             }
@@ -2358,8 +2425,9 @@ private fun MetricPill(label: String) {
 
 private val JSON_LINE_KEY_VAL_REGEX = Regex("^(\\s*)\"([^\"]+)\"(\\s*:\\s*)(.*)$")
 
-private fun highlightJsonLine(line: String): AnnotatedString = buildAnnotatedString {
+private fun highlightJsonLine(line: String, isDark: Boolean = true): AnnotatedString = buildAnnotatedString {
     val match = JSON_LINE_KEY_VAL_REGEX.matchEntire(line)
+    val keyColor = if (isDark) Color(0xFF82AAFF) else Color(0xFF1A56DB)
     if (match != null) {
         val indent = match.groupValues[1]
         val key = match.groupValues[2]
@@ -2367,39 +2435,39 @@ private fun highlightJsonLine(line: String): AnnotatedString = buildAnnotatedStr
         val rest = match.groupValues[4]
 
         append(indent)
-        withStyle(SpanStyle(color = Color(0xFF82AAFF), fontWeight = FontWeight.SemiBold)) {
+        withStyle(SpanStyle(color = keyColor, fontWeight = FontWeight.SemiBold)) {
             append("\"$key\"")
         }
         append(sep)
-        appendColoredJsonValue(rest)
+        appendColoredJsonValue(rest, isDark)
     } else {
-        appendColoredJsonValue(line)
+        appendColoredJsonValue(line, isDark)
     }
 }
 
-private fun AnnotatedString.Builder.appendColoredJsonValue(rawVal: String) {
+private fun AnnotatedString.Builder.appendColoredJsonValue(rawVal: String, isDark: Boolean = true) {
     val trimmed = rawVal.trim()
     when {
         trimmed.startsWith("\"") -> {
-            withStyle(SpanStyle(color = Color(0xFFC3E88D))) {
+            withStyle(SpanStyle(color = if (isDark) Color(0xFFC3E88D) else Color(0xFF1B6E2D))) {
                 append(rawVal)
             }
         }
 
         trimmed.startsWith("true") || trimmed.startsWith("false") -> {
-            withStyle(SpanStyle(color = Color(0xFFFF9CAC), fontWeight = FontWeight.SemiBold)) {
+            withStyle(SpanStyle(color = if (isDark) Color(0xFFFF9CAC) else Color(0xFFB3261E), fontWeight = FontWeight.SemiBold)) {
                 append(rawVal)
             }
         }
 
         trimmed.startsWith("null") -> {
-            withStyle(SpanStyle(color = Color(0xFF90A4AE), fontWeight = FontWeight.SemiBold)) {
+            withStyle(SpanStyle(color = if (isDark) Color(0xFF90A4AE) else Color(0xFF5F6368), fontWeight = FontWeight.SemiBold)) {
                 append(rawVal)
             }
         }
 
         trimmed.firstOrNull()?.let { it.isDigit() || it == '-' } == true -> {
-            withStyle(SpanStyle(color = Color(0xFFF78C6C))) {
+            withStyle(SpanStyle(color = if (isDark) Color(0xFFF78C6C) else Color(0xFFB04A00))) {
                 append(rawVal)
             }
         }

@@ -1,7 +1,10 @@
 package org.cosmicide.plugins.clangd
 
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 import org.cosmicide.command.IdeCommand
 import org.cosmicide.command.registerCommands
 import org.cosmicide.editor.EditorAction
@@ -60,11 +63,23 @@ class ClangdPlugin : CosmicPlugin by plugin(
         val cQuery = loadQuery("tree-sitter/c.scm")
         val cppQuery = loadQuery("tree-sitter/cpp.scm")
 
+        val cTreeSitterPointer = runCatching { ClangdTreeSitterNative.cLanguagePointer() }
+            .onFailure { error ->
+                context.logger.warn("C Tree-sitter grammar could not be loaded", error)
+            }
+            .getOrDefault(0L)
+        val cppTreeSitterPointer = runCatching { ClangdTreeSitterNative.cppLanguagePointer() }
+            .onFailure { error ->
+                context.logger.warn("C++ Tree-sitter grammar could not be loaded", error)
+            }
+            .getOrDefault(0L)
+
         context.registerTreeSitterGrammar(
             id = "org.cosmicide.plugins.clangd.treesitter.c",
             displayName = "C Tree-sitter highlighting",
             languageId = "c",
             highlightQuery = cQuery,
+            languagePointer = cTreeSitterPointer,
             priority = 350,
             fileExtensions = arrayOf("c", "i")
         )
@@ -73,6 +88,7 @@ class ClangdPlugin : CosmicPlugin by plugin(
             displayName = "C++ Tree-sitter highlighting",
             languageId = "cpp",
             highlightQuery = cppQuery,
+            languagePointer = cppTreeSitterPointer,
             priority = 350,
             fileExtensions = arrayOf(
                 "cpp", "cc", "cxx", "c++", "cp", "cppm", "ccm", "cxxm", "c++m",
@@ -129,6 +145,9 @@ class ClangdPlugin : CosmicPlugin by plugin(
             priority = 350
         )
         context.events.emit("dap.adapter.register", clangdDapDescriptor)
+        context.registerDisposable {
+            context.events.emit("dap.adapter.unregister", mapOf("id" to clangdDapDescriptor["id"]))
+        }
 
         context.registerSettingsSchema(
             id = "org.cosmicide.plugins.clangd.settings",
@@ -136,6 +155,14 @@ class ClangdPlugin : CosmicPlugin by plugin(
             description = "Configure clangd indexing, clang-tidy, completion style, and clang-format"
         ) {
             section("Clangd Language Server") {
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "enableLsp",
+                        title = "Enable clangd language server",
+                        summary = "Provide completion, diagnostics, navigation, and inlay hints",
+                        defaultValue = true
+                    )
+                )
                 add(
                     PluginSettingSpec.Toggle(
                         key = "backgroundIndex",
@@ -200,8 +227,25 @@ class ClangdPlugin : CosmicPlugin by plugin(
                         defaultValue = true
                     )
                 )
+                add(
+                    PluginSettingSpec.Text(
+                        key = "extraClangdArgs",
+                        title = "Extra clangd flags",
+                        summary = "Additional arguments passed to clangd (e.g. -j=2 --pch-storage=memory)",
+                        defaultValue = "",
+                        placeholder = "-j=2 --pch-storage=memory"
+                    )
+                )
             }
             section("Formatting") {
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "enableFormatter",
+                        title = "Enable clang-format formatting",
+                        summary = "Format C/C++ files with clang-format",
+                        defaultValue = true
+                    )
+                )
                 add(
                     PluginSettingSpec.Choice(
                         key = "clangFormatFallbackStyle",
@@ -322,6 +366,20 @@ class ClangdPlugin : CosmicPlugin by plugin(
     }
 }
 
+private object ClangdTreeSitterNative {
+    private const val LIBRARY = "clangd_treesitter"
+
+    init {
+        System.loadLibrary(LIBRARY)
+    }
+
+    @JvmStatic
+    external fun cLanguagePointer(): Long
+
+    @JvmStatic
+    external fun cppLanguagePointer(): Long
+}
+
 private fun switchHeaderSource(context: PluginContext, project: Project, activeFile: File?) {
     val file = activeFile ?: return
     val ext = file.extension.lowercase()
@@ -391,41 +449,54 @@ private class ClangFormatProvider(
     override val description = "Formats C, C++, Objective-C, and CUDA files with clang-format"
     override val priority = 300
 
+    private val availabilityCache = ConcurrentHashMap<String, Pair<Long, Boolean>>()
+
     override fun supports(request: EditorFormatterRequest): Boolean =
-        request.file.extension.lowercase() in CLANGD_EXTENSIONS
+        context.settings.getBoolean("enableFormatter", true) &&
+                request.file.extension.lowercase() in CLANGD_EXTENSIONS
 
     override fun format(request: EditorFormatterRequest): EditorFormatterResult = runBlocking {
         formatAsync(request)
     }
 
     override suspend fun formatAsync(request: EditorFormatterRequest): EditorFormatterResult {
-        val workDir = request.project?.root ?: request.file.parentFile ?: File("/")
-        if (!commands.isCommandAvailable("clang-format", workDir)) {
+        if (!context.settings.getBoolean("enableFormatter", true)) {
             return EditorFormatterResult(request.text)
         }
+        val workDir = request.project?.root ?: request.file.parentFile ?: File("/")
+        val cacheKey = runCatching { workDir.canonicalFile.path }.getOrDefault(workDir.absolutePath)
+        val now = System.currentTimeMillis()
+        val available = availabilityCache[cacheKey]?.takeIf { now - it.first < 30_000L }?.second
+            ?: commands.isCommandAvailable("clang-format", workDir).also {
+                availabilityCache[cacheKey] = now to it
+            }
+        if (!available) return EditorFormatterResult(request.text)
+
         val fallbackStyle = context.settings.getString("clangFormatFallbackStyle", "LLVM")
         val tempFile =
             context.storage.resolveCache("clangfmt-${System.nanoTime()}.${request.file.extension}")
-        return try {
-            tempFile.parentFile?.mkdirs()
-            tempFile.writeText(request.text)
-            val result = commands.execute(
-                CommandRequest(
-                    command = "clang-format",
-                    arguments = listOf(
-                        "--assume-filename=${request.file.name}",
-                        "--fallback-style=$fallbackStyle",
-                        "-i",
-                        tempFile.absolutePath
-                    ),
-                    workingDirectory = workDir
+        return withContext(Dispatchers.IO) {
+            try {
+                tempFile.parentFile?.mkdirs()
+                tempFile.writeText(request.text)
+                val result = commands.execute(
+                    CommandRequest(
+                        command = "clang-format",
+                        arguments = listOf(
+                            "--assume-filename=${request.file.absolutePath}",
+                            "--fallback-style=$fallbackStyle",
+                            "-i",
+                            tempFile.absolutePath
+                        ),
+                        workingDirectory = workDir
+                    )
                 )
-            )
-            if (result.successful) EditorFormatterResult(tempFile.readText()) else EditorFormatterResult(
-                request.text
-            )
-        } finally {
-            runCatching { tempFile.delete() }
+                if (result.successful) EditorFormatterResult(tempFile.readText()) else EditorFormatterResult(
+                    request.text
+                )
+            } finally {
+                runCatching { tempFile.delete() }
+            }
         }
     }
 }
@@ -442,7 +513,8 @@ private class ClangdServerProvider(
     override val priority = 350
 
     override fun supports(request: LspServerRequest): Boolean =
-        request.extension.lowercase() in CLANGD_EXTENSIONS
+        context.settings.getBoolean("enableLsp", true) &&
+                request.extension.lowercase() in CLANGD_EXTENSIONS
 
     override fun createDefinition(request: LspServerRequest): LspServerDefinition {
         val args = buildList {
@@ -450,6 +522,8 @@ private class ClangdServerProvider(
             if (context.settings.getBoolean("clangTidy", true)) add("--clang-tidy")
             add("--completion-style=${context.settings.getString("completionStyle", "detailed")}")
             add("--header-insertion=${context.settings.getString("headerInsertion", "iwyu")}")
+            val extra = context.settings.getString("extraClangdArgs", "").trim()
+            if (extra.isNotEmpty()) addAll(extra.split(Regex("\\s+")))
         }
         return LspServerDefinition(
             id = id,

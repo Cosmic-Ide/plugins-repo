@@ -23,10 +23,13 @@
   },
   "capabilities": [
     "editor.lsp",
+    "editor.language",
     "editor.formatter",
     "editor.intelligence",
     "editor.action",
+    "editor.events",
     "commands.register",
+    "process.execute",
     "workspace.read",
     "workspace.write",
     "terminal.open",

@@ -22,6 +22,7 @@ import org.cosmicide.editor.EditorTextActionItem
 import org.cosmicide.editor.EditorTextActionProvider
 import org.cosmicide.editor.FoldingRangeProvider
 import org.cosmicide.editor.registerLspServer
+import org.cosmicide.editor.registerTreeSitterGrammar
 import org.cosmicide.plugin.api.CosmicPlugin
 import org.cosmicide.plugin.api.PluginContext
 import org.cosmicide.plugin.api.PluginSetupAction
@@ -39,6 +40,8 @@ import org.cosmicide.ui.registerSettingsSchema
 import org.cosmicide.ui.registerStatusBarItem
 import org.cosmicide.workspace.WorkspaceEvent
 import java.io.File
+import java.net.URLDecoder
+import java.nio.charset.StandardCharsets
 import kotlin.math.ceil
 
 class MDPlugin : CosmicPlugin by plugin(
@@ -63,16 +66,30 @@ class MDPlugin : CosmicPlugin by plugin(
                     ?.bufferedReader()?.use { it.readText() }
                 ?: error("Markdown highlights.scm not found")
 
+        val treeSitterPointer = runCatching { MDTreeSitterNative.languagePointer() }
+            .onFailure { error ->
+                context.logger.warn("Markdown Tree-sitter grammar could not be loaded", error)
+            }
+            .getOrDefault(0L)
+        context.registerTreeSitterGrammar(
+            id = "org.cosmicide.plugins.md.lsp.treesitter.markdown",
+            displayName = "Markdown language support TreeSitter (markdown)",
+            languageId = "markdown",
+            highlightQuery = query,
+            languagePointer = treeSitterPointer,
+            priority = 350,
+            "md", "markdown", "mdown", "mkdn"
+        )
+
         context.registerLspServer(
             id = "org.cosmicide.plugins.md.lsp",
             displayName = "Markdown language support"
         ) {
             command = "markdown-oxide"
-            registerTreeSitter(
-                query = query,
-                "md", "markdown", "mdown", "mkdn",
-                languageId = "markdown"
-            )
+            fileExtensions("md", "markdown", "mdown", "mkdn")
+            for (extension in MD_EXTENSIONS) {
+                treeSitterHighlightQueries[extension] = query
+            }
         }
 
         context.register(
@@ -245,6 +262,17 @@ class MDPlugin : CosmicPlugin by plugin(
     }
 }
 
+private object MDTreeSitterNative {
+    private const val LIBRARY = "md_treesitter"
+
+    init {
+        System.loadLibrary(LIBRARY)
+    }
+
+    @JvmStatic
+    external fun languagePointer(): Long
+}
+
 private class MarkdownLinkDiagnosticProvider(
     private val context: PluginContext
 ) : DiagnosticProvider {
@@ -260,18 +288,41 @@ private class MarkdownLinkDiagnosticProvider(
         val baseDir = context.file.parentFile ?: context.project.root
         val projectRoot = context.project.root.canonicalFile
         val diagnostics = mutableListOf<DiagnosticItem>()
+        var openFence: Pair<Char, Int>? = null
         context.text.lineSequence().forEachIndexed { lineIdx, line ->
-            MD_LINK_REGEX.findAll(line).forEach { match ->
+            val trimmed = line.trim()
+            val fence = MarkdownTools.parseFenceMarker(trimmed)
+            if (fence != null) {
+                val current = openFence
+                if (current == null) {
+                    openFence = fence
+                } else if (current.first == fence.first && fence.second >= current.second) {
+                    openFence = null
+                }
+                return@forEachIndexed
+            }
+            if (openFence != null) return@forEachIndexed
+            val maskedLine = MarkdownTools.maskInlineCodeSpans(line)
+            MD_LINK_REGEX.findAll(maskedLine).forEach { match ->
                 val rawTarget = match.groupValues[1].trim()
-                val cleanTarget = rawTarget.substringBefore('#').substringBefore('?').trim()
-                if (cleanTarget.isEmpty() ||
-                    cleanTarget.startsWith("http://", ignoreCase = true) ||
-                    cleanTarget.startsWith("https://", ignoreCase = true) ||
-                    cleanTarget.startsWith("mailto:", ignoreCase = true) ||
-                    cleanTarget.startsWith("#")
+                    .removeSurrounding("<", ">")
+                    .substringBefore(" \"")
+                    .substringBefore(" '")
+                    .trim()
+                val rawPath = rawTarget.substringBefore('#').substringBefore('?').trim()
+                if (rawPath.isEmpty() ||
+                    rawPath.startsWith("http://", ignoreCase = true) ||
+                    rawPath.startsWith("https://", ignoreCase = true) ||
+                    rawPath.startsWith("mailto:", ignoreCase = true) ||
+                    rawPath.startsWith("tel:", ignoreCase = true) ||
+                    rawPath.startsWith("data:", ignoreCase = true) ||
+                    rawPath.startsWith("#")
                 ) {
                     return@forEach
                 }
+                val cleanTarget = runCatching {
+                    URLDecoder.decode(rawPath.replace("+", "%2B"), StandardCharsets.UTF_8.name())
+                }.getOrDefault(rawPath)
                 val resolved = runCatching { File(baseDir, cleanTarget).canonicalFile }.getOrNull()
                 val insideProject =
                     resolved != null && resolved.toPath().startsWith(projectRoot.toPath())
@@ -403,10 +454,86 @@ internal data class MarkdownStats(
 )
 
 internal object MarkdownTools {
+    private val WORD_REGEX = Regex("""\S+""")
+    private val HEADING_LINE_REGEX = Regex("""^(#{1,6})\s+(.+)$""")
+    private val HEADING_FOLD_REGEX = Regex("""^(#{1,6})\s+\S""")
+    private val ANCHOR_DISALLOWED_REGEX = Regex("""[^a-z0-9\s_-]""")
+    private val ANCHOR_SPACE_REGEX = Regex("""\s+""")
+
+    internal fun parseFenceMarker(trimmedLine: String): Pair<Char, Int>? {
+        if (trimmedLine.length < 3) return null
+        val ch = trimmedLine[0]
+        if (ch != '`' && ch != '~') return null
+        var count = 0
+        while (count < trimmedLine.length && trimmedLine[count] == ch) {
+            count++
+        }
+        if (count < 3) return null
+        // Backtick info strings cannot contain unescaped backticks per CommonMark.
+        if (ch == '`' && trimmedLine.indexOf('`', startIndex = count) >= 0) return null
+        return ch to count
+    }
+
+    internal fun maskInlineCodeSpans(line: String): String {
+        if ('`' !in line) return line
+        val chars = line.toCharArray()
+        var i = 0
+        while (i < chars.size) {
+            if (chars[i] != '`') {
+                i++
+                continue
+            }
+            var tickLen = 0
+            while (i + tickLen < chars.size && chars[i + tickLen] == '`') tickLen++
+            val searchFrom = i + tickLen
+            var closeIdx = -1
+            var j = searchFrom
+            while (j < chars.size) {
+                if (chars[j] == '`') {
+                    var run = 0
+                    while (j + run < chars.size && chars[j + run] == '`') run++
+                    if (run == tickLen) {
+                        closeIdx = j + run
+                        break
+                    }
+                    j += run
+                } else {
+                    j++
+                }
+            }
+            if (closeIdx > searchFrom) {
+                for (k in i until closeIdx) chars[k] = ' '
+                i = closeIdx
+            } else {
+                i += tickLen
+            }
+        }
+        return String(chars)
+    }
+
     fun computeStats(text: String, wpm: Int = 200): MarkdownStats {
         val lines = if (text.isEmpty()) 0 else text.count { it == '\n' } + 1
-        val words = Regex("""\S+""").findAll(text).count()
-        val headings = Regex("""(?m)^#{1,6}\s+\S""").findAll(text).count()
+        var words = 0
+        var headings = 0
+        var openFence: Pair<Char, Int>? = null
+        text.lineSequence().forEach { rawLine ->
+            val trimmed = rawLine.trim()
+            val fence = parseFenceMarker(trimmed)
+            if (fence != null) {
+                val current = openFence
+                if (current == null) {
+                    openFence = fence
+                } else if (current.first == fence.first && fence.second >= current.second) {
+                    openFence = null
+                }
+                return@forEach
+            }
+            if (openFence != null) return@forEach
+            words += WORD_REGEX.findAll(rawLine).count()
+            if (HEADING_FOLD_REGEX.containsMatchIn(trimmed)) {
+                headings++
+            }
+        }
         val mins = if (words == 0) 0 else ceil(words.toDouble() / wpm.coerceAtLeast(50)).toInt()
             .coerceAtLeast(1)
         return MarkdownStats(words, headings, lines, mins)
@@ -414,21 +541,32 @@ internal object MarkdownTools {
 
     fun generateToc(text: String): String {
         val sb = StringBuilder()
-        var inCodeBlock = false
+        var openFence: Pair<Char, Int>? = null
+        val seenAnchors = mutableMapOf<String, Int>()
         text.lineSequence().forEach { rawLine ->
             val trimmed = rawLine.trim()
-            if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
-                inCodeBlock = !inCodeBlock
+            val fence = parseFenceMarker(trimmed)
+            if (fence != null) {
+                val current = openFence
+                if (current == null) {
+                    openFence = fence
+                } else if (current.first == fence.first && fence.second >= current.second) {
+                    openFence = null
+                }
                 return@forEach
             }
-            if (inCodeBlock) return@forEach
-            val match = Regex("""^(#{1,6})\s+(.+)$""").find(trimmed) ?: return@forEach
+            if (openFence != null) return@forEach
+            val match = HEADING_LINE_REGEX.find(trimmed) ?: return@forEach
             val level = match.groupValues[1].length
             val title = match.groupValues[2].trim().trimEnd('#').trim()
-            val anchor = title.lowercase()
-                .replace(Regex("""[^a-z0-9\s-]"""), "")
+            val baseSlug = title.lowercase()
+                .replace(ANCHOR_DISALLOWED_REGEX, "")
                 .trim()
-                .replace(Regex("""\s+"""), "-")
+                .replace(ANCHOR_SPACE_REGEX, "-")
+                .ifEmpty { "section" }
+            val count = seenAnchors[baseSlug] ?: 0
+            seenAnchors[baseSlug] = count + 1
+            val anchor = if (count == 0) baseSlug else "$baseSlug-$count"
             val indent = "  ".repeat((level - 1).coerceAtLeast(0))
             sb.append("$indent- [$title](#$anchor)\n")
         }
@@ -440,26 +578,29 @@ internal object MarkdownTools {
         val regions = mutableListOf<FoldRegion>()
         val headingStack = ArrayDeque<Pair<Int, Int>>() // level to startLine
         var fenceStart: Int? = null
-        var inCode = false
+        var openFence: Pair<Char, Int>? = null
 
         lines.forEachIndexed { idx, raw ->
             val trimmed = raw.trim()
-            if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
-                if (!inCode) {
-                    inCode = true
+            val fence = parseFenceMarker(trimmed)
+            if (fence != null) {
+                val current = openFence
+                if (current == null) {
+                    openFence = fence
                     fenceStart = idx
-                } else {
-                    inCode = false
+                } else if (current.first == fence.first && fence.second >= current.second) {
+                    openFence = null
                     val start = fenceStart
                     if (start != null && idx > start) {
-                        regions += FoldRegion(start, idx, "```...```")
+                        val marker = current.first.toString().repeat(current.second)
+                        regions += FoldRegion(start, idx, "$marker...$marker")
                     }
                     fenceStart = null
                 }
                 return@forEachIndexed
             }
-            if (inCode) return@forEachIndexed
-            val headingMatch = Regex("""^(#{1,6})\s+""").find(trimmed)
+            if (openFence != null) return@forEachIndexed
+            val headingMatch = HEADING_FOLD_REGEX.find(trimmed)
             if (headingMatch != null) {
                 val level = headingMatch.groupValues[1].length
                 while (headingStack.isNotEmpty() && headingStack.last().first >= level) {

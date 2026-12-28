@@ -1,88 +1,81 @@
-; Keywords
-[
-  "auto"
-  "break"
-  "case"
-  "const"
-  "continue"
-  "default"
-  "do"
-  "else"
-  "enum"
-  "extern"
-  "for"
-  "goto"
-  "if"
-  "inline"
-  "register"
-  "restrict"
-  "return"
-  "sizeof"
-  "static"
-  "struct"
-  "switch"
-  "typedef"
-  "union"
-  "volatile"
-  "while"
-  "_Alignas"
-  "_Alignof"
-  "_Atomic"
-  "_Bool"
-  "_Complex"
-  "_Generic"
-  "_Imaginary"
-  "_Noreturn"
-  "_Static_assert"
-  "_Thread_local"
-] @keyword
+(identifier) @variable
 
-[
-  "NULL"
-  "true"
-  "false"
-] @constant.builtin
+((identifier) @constant
+ (#match? @constant "^[A-Z][A-Z\\d_]*$"))
 
-; Types
-(primitive_type) @type.builtin
-(type_identifier) @type
-(sized_type_specifier) @type.builtin
+"break" @keyword
+"case" @keyword
+"const" @keyword
+"continue" @keyword
+"default" @keyword
+"do" @keyword
+"else" @keyword
+"enum" @keyword
+"extern" @keyword
+"for" @keyword
+"if" @keyword
+"inline" @keyword
+"return" @keyword
+"sizeof" @keyword
+"static" @keyword
+"struct" @keyword
+"switch" @keyword
+"typedef" @keyword
+"union" @keyword
+"volatile" @keyword
+"while" @keyword
 
-; Preprocessor
-(preproc_directive) @keyword.control
-(preproc_include) @include
-(preproc_def name: (identifier) @constant.macro)
-(preproc_function_def name: (identifier) @function.macro)
+"#define" @keyword
+"#elif" @keyword
+"#else" @keyword
+"#endif" @keyword
+"#if" @keyword
+"#ifdef" @keyword
+"#ifndef" @keyword
+"#include" @keyword
+(preproc_directive) @keyword
 
-; Functions
-(function_declarator declarator: (identifier) @function)
-(call_expression function: (identifier) @function.call)
+"--" @operator
+"-" @operator
+"-=" @operator
+"->" @operator
+"=" @operator
+"!=" @operator
+"*" @operator
+"&" @operator
+"&&" @operator
+"+" @operator
+"++" @operator
+"+=" @operator
+"<" @operator
+"==" @operator
+">" @operator
+"||" @operator
 
-; Comments
-(comment) @comment
+"." @delimiter
+";" @delimiter
 
-; Strings & Chars
-[
-  (string_literal)
-  (system_lib_string)
-] @string
-(char_literal) @character
-(escape_sequence) @string.escape
+(string_literal) @string
+(system_lib_string) @string
 
-; Numbers
+(null) @constant
 (number_literal) @number
+(char_literal) @number
 
-; Parameters & Fields
-(parameter_declaration declarator: (identifier) @variable.parameter)
 (field_identifier) @property
+(statement_identifier) @label
+(type_identifier) @type
+(primitive_type) @type
+(sized_type_specifier) @type
 
-; Operators
-[
-  "+" "-" "*" "/" "%" "=" "+=" "-=" "*=" "/=" "%="
-  "==" "!=" "<" "<=" ">" ">=" "&&" "||" "!" "~" "&" "|" "^" "<<" ">>"
-  "++" "--" "->" "."
-] @operator
+(call_expression
+  function: (identifier) @function)
+(call_expression
+  function: (field_expression
+    field: (field_identifier) @function))
+(function_declarator
+  declarator: (identifier) @function)
+(preproc_function_def
+  name: (identifier) @function.special)
 
-; Delimiters
-[ ";" "," ":" ] @punctuation.delimiter
-[ "(" ")" "[" "]" "{" "}" ] @punctuation.bracket
+(comment) @comment

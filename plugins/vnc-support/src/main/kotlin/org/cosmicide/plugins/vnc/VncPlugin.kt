@@ -1,9 +1,7 @@
 package org.cosmicide.plugins.vnc
 
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import org.cosmicide.command.IdeCommand
 import org.cosmicide.command.registerCommands
 import org.cosmicide.editor.EditorExtensionPoints
@@ -11,6 +9,7 @@ import org.cosmicide.plugin.api.CosmicPlugin
 import org.cosmicide.plugin.api.HostPlatformServices
 import org.cosmicide.plugin.api.PluginContext
 import org.cosmicide.plugin.api.PluginSetupAction
+import org.cosmicide.plugin.api.launch
 import org.cosmicide.plugin.api.plugin
 import org.cosmicide.plugin.api.register
 import org.cosmicide.plugin.api.settings
@@ -28,6 +27,7 @@ import org.cosmicide.ui.StatusBarItem
 import org.cosmicide.ui.StatusBarTone
 import org.cosmicide.ui.registerSettingsSchema
 import org.cosmicide.ui.registerStatusBarItem
+import java.io.File
 
 class VncPlugin : CosmicPlugin by plugin(
     id = "org.cosmicide.plugins.vnc",
@@ -57,21 +57,24 @@ class VncPlugin : CosmicPlugin by plugin(
             serverManager.shutdown()
         }
 
-        // Immediately configure DISPLAY=:1 in shell startup files and start Xvnc :1 if enabled
-        serverManager.configureDisplayEnvironment()
-        if (context.settings.getBoolean("autoStartServer", true)) {
-            serverManager.ensureServerRunningAsync()
+        context.launch {
+            serverManager.configureDisplayEnvironment()
+            if (context.settings.getBoolean("autoStartServer", true)) {
+                serverManager.startServer()
+            } else {
+                serverManager.refreshStatus()
+            }
         }
 
         context.register(
             point = EditorExtensionPoints.CUSTOM_EDITOR_TAB_PROVIDER,
-            extension = VncPreviewProvider(serverManager),
+            extension = VncPreviewProvider(serverManager, context.settings),
             priority = 340
         )
 
         context.register(
             point = EditorExtensionPoints.EDITOR_ACTION_PROVIDER,
-            extension = VncEditorActionProvider(serverManager, context.settings),
+            extension = VncEditorActionProvider(),
             priority = 340
         )
 
@@ -84,14 +87,14 @@ class VncPlugin : CosmicPlugin by plugin(
         context.registerSettingsSchema(
             id = "org.cosmicide.plugins.vnc.settings",
             label = "X11 & VNC Display",
-            description = "Configure TigerVNC resolution, window manager, and auto-start behavior"
+            description = "Configure TigerVNC resolution, window manager, scaling, clipboard, and auto-start"
         ) {
-            section("Display Server (:1)") {
+            section("Display Server") {
                 add(
                     PluginSettingSpec.Choice(
                         key = "resolution",
                         title = "Virtual display resolution",
-                        summary = "Screen resolution for Xvnc :1",
+                        summary = "Screen resolution for Xvnc",
                         defaultValue = "1024x768",
                         options = listOf(
                             PluginSettingSpec.ChoiceOption("800x600", "800 × 600"),
@@ -105,7 +108,7 @@ class VncPlugin : CosmicPlugin by plugin(
                     PluginSettingSpec.Choice(
                         key = "windowManager",
                         title = "Window manager",
-                        summary = "Desktop window manager started inside Xvnc :1",
+                        summary = "Desktop window manager started inside Xvnc",
                         defaultValue = "openbox",
                         options = listOf(
                             PluginSettingSpec.ChoiceOption("openbox", "Openbox"),
@@ -114,10 +117,43 @@ class VncPlugin : CosmicPlugin by plugin(
                     )
                 )
                 add(
+                    PluginSettingSpec.IntSlider(
+                        key = VncServerManager.KEY_VNC_PORT,
+                        title = "VNC RFB port",
+                        summary = "Local TCP port (5900 + display number, default 5901 = :1)",
+                        defaultValue = VncServerManager.RFB_PORT,
+                        minValue = 5901,
+                        maxValue = 5910,
+                        step = 1
+                    )
+                )
+                add(
                     PluginSettingSpec.Toggle(
                         key = "autoStartServer",
-                        title = "Auto-start Xvnc :1",
-                        summary = "Automatically start the X11 server when a project opens",
+                        title = "Auto-start Xvnc",
+                        summary = "Automatically start the X11 server when Cosmic IDE starts",
+                        defaultValue = true
+                    )
+                )
+            }
+            section("Viewer") {
+                add(
+                    PluginSettingSpec.Choice(
+                        key = VncServerManager.KEY_SCALING_MODE,
+                        title = "Default canvas scaling",
+                        summary = "Fit desktop to viewport or render at 1:1 native pixels",
+                        defaultValue = "fit",
+                        options = listOf(
+                            PluginSettingSpec.ChoiceOption("fit", "Fit to screen"),
+                            PluginSettingSpec.ChoiceOption("actual", "1:1 Native pixels")
+                        )
+                    )
+                )
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = VncServerManager.KEY_CLIPBOARD_SYNC,
+                        title = "Sync X11 clipboard",
+                        summary = "Mirror X11 cut-text updates to Android clipboard",
                         defaultValue = true
                     )
                 )
@@ -128,41 +164,37 @@ class VncPlugin : CosmicPlugin by plugin(
             id = "org.cosmicide.plugins.vnc.statusBar",
             displayName = "VNC Display Status"
         ) { statusContext ->
-            flow {
-                var lastState: Boolean? = null
-                while (currentCoroutineContext().isActive) {
-                    val running = serverManager.isServerRunning()
-                    if (running != lastState) {
-                        lastState = running
-                        emit(
-                            StatusBarItem(
-                                id = "vnc.display",
-                                text = if (running) "VNC :1 ●" else "VNC :1 ○",
-                                icon = "terminal",
-                                tooltip = if (running) "Xvnc :1 running — tap to open VNC Display" else "Xvnc :1 stopped — tap to open VNC Display",
-                                alignment = StatusBarAlignment.END,
-                                priority = 120,
-                                tone = if (running) StatusBarTone.SUCCESS else StatusBarTone.NEUTRAL,
-                                onClick = { VncTabManager.openAndFocusVncTab(statusContext.project) }
-                            )
-                        )
-                    }
-                    delay(4_000L)
+            serverManager.serverRunningFlow
+                .onStart { serverManager.refreshStatus() }
+                .map { running ->
+                    val displayNum = serverManager.currentDisplayNumber()
+                    StatusBarItem(
+                        id = "vnc.display",
+                        text = if (running) "VNC :$displayNum ●" else "VNC :$displayNum ○",
+                        icon = "terminal",
+                        tooltip = if (running) {
+                            "Xvnc :$displayNum running — tap to open VNC Display"
+                        } else {
+                            "Xvnc :$displayNum stopped — tap to open VNC Display"
+                        },
+                        alignment = StatusBarAlignment.END,
+                        priority = 120,
+                        tone = if (running) StatusBarTone.SUCCESS else StatusBarTone.NEUTRAL,
+                        onClick = { VncTabManager.openAndFocusVncTab(statusContext.project) }
+                    )
                 }
-            }
         }
 
         context.registerCommands(
             id = "org.cosmicide.plugins.vnc.ideCommands",
             displayName = "VNC & X11 Display Commands",
-            description = "Open the VNC display tab or control the Xvnc :1 server",
+            description = "Open the VNC display tab or control the Xvnc server",
             priority = 340
         ) { _ ->
-            val ui = context.services.get(IdeServices.USER_INTERACTION)
             listOf(
                 IdeCommand(
                     id = "org.cosmicide.plugins.vnc.cmd.openDisplay",
-                    title = "VNC: Open Display Tab (:1)",
+                    title = "VNC: Open Display Tab",
                     category = "VNC",
                     description = "Open the interactive X11 / VNC desktop display tab",
                     isEnabled = { it.project != null }
@@ -172,13 +204,15 @@ class VncPlugin : CosmicPlugin by plugin(
                 },
                 IdeCommand(
                     id = "org.cosmicide.plugins.vnc.cmd.startServer",
-                    title = "VNC: Start Display Server (:1)",
+                    title = "VNC: Start Display Server",
                     category = "VNC",
-                    description = "Start TigerVNC X11 server on DISPLAY=:1 (port 5901)"
+                    description = "Start TigerVNC X11 server"
                 ) { ctx ->
-                    val result = serverManager.startServer(ctx.project?.root ?: java.io.File("/"))
+                    val ui = context.services.get(IdeServices.USER_INTERACTION)
+                    val result = serverManager.startServer(ctx.project?.root ?: File("/"))
+                    val displayNum = serverManager.currentDisplayNumber()
                     if (result.isSuccess) {
-                        ui?.notify("VNC server running on DISPLAY=:1", NotificationSeverity.SUCCESS)
+                        ui?.notify("VNC server running on DISPLAY=:$displayNum", NotificationSeverity.SUCCESS)
                     } else {
                         ui?.notify(
                             result.exceptionOrNull()?.message ?: "Failed to start VNC server",
@@ -188,16 +222,17 @@ class VncPlugin : CosmicPlugin by plugin(
                 },
                 IdeCommand(
                     id = "org.cosmicide.plugins.vnc.cmd.stopServer",
-                    title = "VNC: Stop Display Server (:1)",
+                    title = "VNC: Stop Display Server",
                     category = "VNC",
-                    description = "Stop TigerVNC X11 server on DISPLAY=:1"
+                    description = "Stop TigerVNC X11 server"
                 ) { ctx ->
-                    serverManager.stopServer(ctx.project?.root ?: java.io.File("/"))
+                    val ui = context.services.get(IdeServices.USER_INTERACTION)
+                    serverManager.stopServer(ctx.project?.root ?: File("/"))
                     ui?.notify("VNC server stopped", NotificationSeverity.INFO)
                 }
             )
         }
 
-        context.logger.info("X11 & VNC Desktop Display plugin activated on DISPLAY=:1")
+        context.logger.info("X11 & VNC Desktop Display plugin activated")
     }
 }

@@ -1,6 +1,11 @@
 [versions]
 kotlin = "2.4.21"
 agp = "9.5.3"
+ideApi = "3.0.1-SNAPSHOT"
+composeMaterial3 = "1.5.0-rc01"
+minSdk = "26"
+targetSdk = "37"
+compileSdk = "37"
 
 [plugins]
 compose-compiler = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }

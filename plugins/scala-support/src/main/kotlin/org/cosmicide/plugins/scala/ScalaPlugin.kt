@@ -12,6 +12,7 @@ import org.cosmicide.editor.LspServerDefinition
 import org.cosmicide.editor.LspServerProvider
 import org.cosmicide.editor.LspServerRequest
 import org.cosmicide.editor.TreeSitterGrammarProvider
+import org.cosmicide.editor.registerTreeSitterGrammar
 import org.cosmicide.plugin.api.CosmicPlugin
 import org.cosmicide.plugin.api.PluginContext
 import org.cosmicide.plugin.api.PluginLogger
@@ -57,6 +58,7 @@ import org.cosmicide.ui.registerStatusBarItem
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
+import java.util.concurrent.ConcurrentHashMap
 
 class ScalaPlugin : CosmicPlugin by plugin(
     id = "org.cosmicide.plugins.scala",
@@ -73,10 +75,22 @@ class ScalaPlugin : CosmicPlugin by plugin(
         val processes = context.services.require(IdeServices.TOOL_PROCESS)
         val commands = context.services.require(IdeServices.COMMAND_EXECUTION)
 
-        context.register(
-            point = EditorExtensionPoints.TREE_SITTER_PROVIDER,
-            extension = ScalaTreeSitterGrammarProvider,
-            priority = 350
+        val scalaTreeSitterPointer = runCatching { ScalaTreeSitterNative.languagePointer() }
+            .onFailure { error ->
+                context.logger.warn("Scala Tree-sitter grammar could not be loaded", error)
+            }
+            .getOrDefault(0L)
+        context.registerTreeSitterGrammar(
+            id = "org.cosmicide.plugins.scala.treesitter",
+            displayName = "Scala Tree-sitter highlighting",
+            languageId = "scala",
+            highlightQuery = ScalaTreeSitterGrammarProvider.highlightQuery,
+            languagePointer = scalaTreeSitterPointer,
+            priority = 350,
+            "scala",
+            "sc",
+            "sbt",
+            "mill"
         )
         context.register(
             point = EditorExtensionPoints.LSP_SERVER_PROVIDER,
@@ -95,17 +109,17 @@ class ScalaPlugin : CosmicPlugin by plugin(
         )
         context.register(
             point = ProjectExtensionPoints.COMMAND_PROVIDER,
-            extension = ScalaProjectCommandProvider,
+            extension = ScalaProjectCommandProvider(context),
             priority = 350
         )
         context.register(
             point = ProjectExtensionPoints.TASK_PROVIDER,
-            extension = ScalaProjectTaskProvider,
+            extension = ScalaProjectTaskProvider(context),
             priority = 350
         )
         context.register(
             point = ProjectExtensionPoints.RUN_CONFIGURATION_PROVIDER,
-            extension = ScalaRunConfigurationProvider,
+            extension = ScalaRunConfigurationProvider(context),
             priority = 350
         )
         context.register(
@@ -124,6 +138,14 @@ class ScalaPlugin : CosmicPlugin by plugin(
             description = "Configure Metals language server and Scala build tool preferences"
         ) {
             section("Metals Language Server") {
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "enableLsp",
+                        title = "Enable Metals language server",
+                        summary = "Use Metals LSP for Scala completions, diagnostics, and navigation",
+                        defaultValue = true
+                    )
+                )
                 add(
                     PluginSettingSpec.IntSlider(
                         key = "metalsHeapMb",
@@ -226,7 +248,10 @@ class ScalaPlugin : CosmicPlugin by plugin(
         ) { cmdContext ->
             val project = cmdContext.project ?: return@registerCommands emptyList()
             if (!ScalaProjectTypeProvider.supports(project.root)) return@registerCommands emptyList()
-            val tool = scalaBuildTool(project.root)
+            val tool = resolveScalaBuildTool(
+                project.root,
+                context.settings.getString("preferredBuildTool", "auto")
+            )
 
             fun scalaCommand(
                 operation: String,
@@ -240,7 +265,10 @@ class ScalaPlugin : CosmicPlugin by plugin(
                 isEnabled = { ctx -> ctx.project?.let { ScalaProjectTypeProvider.supports(it.root) } == true },
                 execute = { ctx ->
                     val activeProject = ctx.project ?: return@IdeCommand
-                    val activeTool = scalaBuildTool(activeProject.root)
+                    val activeTool = resolveScalaBuildTool(
+                        activeProject.root,
+                        context.settings.getString("preferredBuildTool", "auto")
+                    )
                     val terminal = context.services.get(IdeServices.TERMINAL)
                     val ui = context.services.get(IdeServices.USER_INTERACTION)
                     val opened = terminal?.openTerminal(
@@ -290,7 +318,8 @@ private class MetalsServerProvider(
     override val priority = 350
 
     override fun supports(request: LspServerRequest): Boolean =
-        request.extension.lowercase() in SCALA_FILE_EXTENSIONS
+        context.settings.getBoolean("enableLsp", true) &&
+            request.extension.lowercase() in SCALA_FILE_EXTENSIONS
 
     override fun createDefinition(request: LspServerRequest) = LspServerDefinition(
         id = id,
@@ -302,6 +331,17 @@ private class MetalsServerProvider(
         enableSignatureHelp = context.settings.getBoolean("enableSignatureHelp", true),
         initializationTimeoutMillis = 120_000
     )
+}
+
+private object ScalaTreeSitterNative {
+    private const val LIBRARY = "scala_treesitter"
+
+    init {
+        System.loadLibrary(LIBRARY)
+    }
+
+    @JvmStatic
+    external fun languagePointer(): Long
 }
 
 private object ScalaTreeSitterGrammarProvider : TreeSitterGrammarProvider {
@@ -487,14 +527,19 @@ private object ScalaProjectCreationProvider : ProjectCreationProvider {
     }
 }
 
-private object ScalaProjectCommandProvider : ProjectCommandProvider {
+private class ScalaProjectCommandProvider(
+    private val context: PluginContext
+) : ProjectCommandProvider {
     override val id = "org.cosmicide.plugins.scala.commands"
     override val displayName = "Scala commands"
     override val description = "Build, run, test, and maintain Scala projects"
 
     override fun commands(project: Project): List<ProjectCommand> {
         if (!ScalaProjectTypeProvider.supports(project.root)) return emptyList()
-        val tool = scalaBuildTool(project.root)
+        val tool = resolveScalaBuildTool(
+            project.root,
+            context.settings.getString("preferredBuildTool", "auto")
+        )
 
         return buildList {
             add(tool.command("resolve", "Resolve dependencies", ProjectCommandKind.SYNC))
@@ -520,7 +565,9 @@ private object ScalaProjectCommandProvider : ProjectCommandProvider {
     )
 }
 
-private object ScalaProjectTaskProvider : ProjectTaskProvider {
+private class ScalaProjectTaskProvider(
+    private val context: PluginContext
+) : ProjectTaskProvider {
     override val id = "org.cosmicide.plugins.scala.tasks"
     override val displayName = "Scala tasks"
     override val description = "Tasks for the detected Scala build tool"
@@ -529,7 +576,10 @@ private object ScalaProjectTaskProvider : ProjectTaskProvider {
         ScalaProjectTypeProvider.supports(project.root)
 
     override suspend fun tasks(project: Project): List<ProjectTask> {
-        val tool = scalaBuildTool(project.root)
+        val tool = resolveScalaBuildTool(
+            project.root,
+            context.settings.getString("preferredBuildTool", "auto")
+        )
         return tool.operations
             .filter { (operation, _) ->
                 operation != "run" || hasRunnableScalaSource(project.root)
@@ -546,7 +596,9 @@ private object ScalaProjectTaskProvider : ProjectTaskProvider {
     }
 }
 
-private object ScalaRunConfigurationProvider : RunConfigurationProvider {
+private class ScalaRunConfigurationProvider(
+    private val context: PluginContext
+) : RunConfigurationProvider {
     override val id = "org.cosmicide.plugins.scala.runConfigurations"
     override val displayName = "Scala Run Configurations"
     override val description = "Runnable Scala targets for the detected build tool"
@@ -556,7 +608,10 @@ private object ScalaRunConfigurationProvider : RunConfigurationProvider {
 
     override suspend fun configurations(project: Project): List<RunConfiguration> {
         if (!supports(project) || !hasRunnableScalaSource(project.root)) return emptyList()
-        val tool = scalaBuildTool(project.root)
+        val tool = resolveScalaBuildTool(
+            project.root,
+            context.settings.getString("preferredBuildTool", "auto")
+        )
         return listOf(
             RunConfiguration(
                 id = "$id.${tool.name.lowercase()}.run",
@@ -701,14 +756,25 @@ private fun scalaProjectMarkers(root: File): Sequence<File> = sequence {
         .forEach { yield(it) }
 }
 
-private fun hasRunnableScalaSource(root: File): Boolean =
-    root.walkTopDown()
+private val runnableScalaCache = ConcurrentHashMap<String, Pair<Long, Boolean>>()
+private const val RUNNABLE_SCALA_CACHE_TTL_MS = 4_000L
+
+private fun hasRunnableScalaSource(root: File): Boolean {
+    val key = root.absolutePath
+    val now = System.currentTimeMillis()
+    runnableScalaCache[key]?.let { (cachedAt, value) ->
+        if (now - cachedAt < RUNNABLE_SCALA_CACHE_TTL_MS) return value
+    }
+    val detected = root.walkTopDown()
         .onEnter { it == root || it.name !in SCAN_EXCLUDED_DIRECTORIES }
         .filter { it.isFile && it.extension.lowercase() in setOf("scala", "sc") }
         .any { source ->
             val text = runCatching(source::readText).getOrDefault("")
             SCALA_MAIN_REGEX.containsMatchIn(text)
         }
+    runnableScalaCache[key] = now to detected
+    return detected
+}
 
 private fun File.writeScalaSource(packageName: String, kind: String) {
     val sourceDirectory = resolve("src/main/scala/${packageName.replace('.', '/')}")
@@ -765,12 +831,26 @@ private val SCALA_MAIN_REGEX = Regex(
 private val SCALA_INSTALL_COMMAND = $$"""
     set -e
     if [ ! -f "$HOME/.sdkman/bin/sdkman-init.sh" ]; then
-        curl -s "https://get.sdkman.io" | bash
+        curl -fsSL "https://get.sdkman.io?ci=true" | bash
     fi
+    set +e
     . "$HOME/.sdkman/bin/sdkman-init.sh"
-    sdk install java
-    sdk install scala
-    sdk install sbt
+    export sdkman_auto_answer=true
+    sdk install java </dev/null || true
+    sdk install scala </dev/null || true
+    sdk install sbt </dev/null || true
+    set -e
+
+    mkdir -p "$HOME/.local/bin"
+    export PATH="$HOME/.local/bin:$HOME/.local/share/coursier/bin:$PATH"
+    if ! command -v cs >/dev/null 2>&1; then
+        TMP_GZ="$(mktemp)"
+        trap 'rm -f "$TMP_GZ"' EXIT
+        curl -fsSL "$$COURSIER_URL" -o "$TMP_GZ"
+        gzip -dc "$TMP_GZ" > "$HOME/.local/bin/cs"
+        chmod +x "$HOME/.local/bin/cs"
+    fi
+    cs install metals scala-cli --install-dir "$HOME/.local/bin"
 """.trimIndent()
 
 private fun resolveScalaBuildTool(root: File, preferred: String): ScalaBuildTool =

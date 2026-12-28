@@ -7,10 +7,11 @@ import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.timeout
 import io.ktor.client.request.request
 import io.ktor.client.request.setBody
-import io.ktor.client.statement.bodyAsBytes
+import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.contentType
+import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.cosmicide.plugins.http.model.HttpCookieItem
@@ -18,35 +19,69 @@ import org.cosmicide.plugins.http.model.HttpMethod
 import org.cosmicide.plugins.http.model.HttpRequestSpec
 import org.cosmicide.plugins.http.model.HttpResponseResult
 import org.cosmicide.plugins.http.parser.HttpFileParser
+import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
+import java.security.cert.X509Certificate
+import javax.net.ssl.X509TrustManager
+
+data class HttpClientOptions(
+    val timeoutSeconds: Int = 30,
+    val followRedirects: Boolean = true,
+    val verifySsl: Boolean = true,
+    val maxResponseSizeKb: Int = 2048
+)
 
 /**
- * Executes HTTP/REST requests using Ktor's `HttpClient(CIO)` (already bundled in Cosmic IDE)
- * with variable interpolation (`{{var}}`), Bearer/Basic/API-Key auth, cookie parsing,
- * and automatic JSON pretty-printing.
+ * Executes HTTP/REST requests using Ktor's `HttpClient(CIO)` with streaming size cap,
+ * configurable timeouts/redirects/TLS, variable interpolation, and JSON formatting.
  */
 object HttpClientExecutor {
 
-    private const val MAX_BODY_BYTES = 2 * 1024 * 1024 // 2 MB cap for smooth UI rendering
+    private val clientCache = LinkedHashMap<Pair<Boolean, Boolean>, HttpClient>()
 
-    private val ktorClient: HttpClient by lazy {
-        HttpClient(CIO) {
+    @Synchronized
+    private fun getOrCreateClient(followRedirects: Boolean, verifySsl: Boolean): HttpClient {
+        val key = followRedirects to verifySsl
+        clientCache[key]?.let { return it }
+        val client = HttpClient(CIO) {
             expectSuccess = false
             install(HttpTimeout) {
                 connectTimeoutMillis = 15_000L
                 requestTimeoutMillis = 30_000L
                 socketTimeoutMillis = 30_000L
             }
-            install(HttpRedirect) {
-                checkHttpMethod = false
+            if (followRedirects) {
+                install(HttpRedirect) {
+                    checkHttpMethod = false
+                }
+            }
+            if (!verifySsl) {
+                engine {
+                    https {
+                        trustManager = object : X509TrustManager {
+                            override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+                            override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
+                            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+                        }
+                    }
+                }
             }
         }
+        clientCache[key] = client
+        return client
+    }
+
+    @Synchronized
+    fun closeClient() {
+        clientCache.values.forEach { runCatching { it.close() } }
+        clientCache.clear()
     }
 
     suspend fun execute(
         spec: HttpRequestSpec,
         envVariables: Map<String, String> = emptyMap(),
         fileVariables: Map<String, String> = emptyMap(),
+        options: HttpClientOptions = HttpClientOptions(),
         clientOverride: HttpClient? = null
     ): HttpResponseResult = withContext(Dispatchers.IO) {
         val startMs = System.currentTimeMillis()
@@ -59,15 +94,17 @@ object HttpClientExecutor {
         }
         val resolvedBody = HttpFileParser.buildResolvedBody(spec, envVariables, fileVariables)
         val curlCommand = HttpFileParser.toCurlCommand(spec, envVariables, fileVariables)
+        val timeoutMs = options.timeoutSeconds.coerceIn(5, 180) * 1000L
+        val maxBodyBytes = options.maxResponseSizeKb.coerceIn(64, 8192) * 1024
 
         try {
-            val client = clientOverride ?: ktorClient
+            val client = clientOverride ?: getOrCreateClient(options.followRedirects, options.verifySsl)
             val response = client.request(resolvedUrl) {
                 method = spec.method.toKtorMethod()
                 timeout {
-                    connectTimeoutMillis = 15_000L
-                    requestTimeoutMillis = 30_000L
-                    socketTimeoutMillis = 30_000L
+                    connectTimeoutMillis = minOf(timeoutMs, 20_000L)
+                    requestTimeoutMillis = timeoutMs
+                    socketTimeoutMillis = timeoutMs
                 }
 
                 for ((k, v) in resolvedHeaders) {
@@ -84,7 +121,28 @@ object HttpClientExecutor {
                 }
             }
 
-            val rawBytes = response.bodyAsBytes()
+            // Stream response body with bounded buffer to prevent OOM on large payloads
+            val channel = response.bodyAsChannel()
+            val baos = ByteArrayOutputStream()
+            val chunk = ByteArray(16 * 1024)
+            var totalBytesRead = 0
+            var truncated = false
+            while (true) {
+                val read = channel.readAvailable(chunk, 0, chunk.size)
+                if (read <= 0) break
+                val remaining = maxBodyBytes - baos.size()
+                if (remaining > 0) {
+                    val toWrite = minOf(read, remaining)
+                    baos.write(chunk, 0, toWrite)
+                    if (toWrite < read) truncated = true
+                } else {
+                    truncated = true
+                }
+                totalBytesRead += read
+                if (truncated && totalBytesRead >= maxBodyBytes + 64 * 1024) {
+                    break
+                }
+            }
             val elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
 
             val responseHeaders = LinkedHashMap<String, List<String>>()
@@ -98,19 +156,15 @@ object HttpClientExecutor {
                 .map { parseSetCookieHeader(it) }
 
             val contentTypeHeader = response.headers[HttpHeaders.ContentType] ?: "text/plain"
-            val truncatedBytes = if (rawBytes.size > MAX_BODY_BYTES) {
-                rawBytes.copyOf(MAX_BODY_BYTES)
-            } else {
-                rawBytes
-            }
-            val rawBodyText = String(truncatedBytes, StandardCharsets.UTF_8) +
-                    if (rawBytes.size > MAX_BODY_BYTES) "\n\n... [Truncated at 2 MB]" else ""
+            val capturedBytes = baos.toByteArray()
+            val rawBodyText = String(capturedBytes, StandardCharsets.UTF_8) +
+                if (truncated) "\n\n... [Truncated at ${options.maxResponseSizeKb} KB]" else ""
 
             val isJson = isLikelyJson(contentTypeHeader, rawBodyText)
             val isXmlOrHtml = contentTypeHeader.contains("xml", ignoreCase = true) ||
-                    contentTypeHeader.contains("html", ignoreCase = true)
+                contentTypeHeader.contains("html", ignoreCase = true)
             val prettyText =
-                if (isJson) HttpFileParser.formatJsonIfPossible(rawBodyText) else rawBodyText
+                if (isJson && !truncated) HttpFileParser.formatJsonIfPossible(rawBodyText) else rawBodyText
 
             HttpResponseResult(
                 requestId = spec.id,
@@ -120,7 +174,7 @@ object HttpClientExecutor {
                 statusCode = response.status.value,
                 statusMessage = response.status.description.ifBlank { defaultStatusText(response.status.value) },
                 elapsedMs = elapsedMs,
-                sizeBytes = rawBytes.size,
+                sizeBytes = totalBytesRead,
                 headers = responseHeaders,
                 cookies = cookies,
                 rawBody = rawBodyText,
@@ -206,7 +260,7 @@ object HttpClientExecutor {
         if (contentType.contains("json", ignoreCase = true)) return true
         val trimmed = body.trim()
         return (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
-                (trimmed.startsWith("[") && trimmed.endsWith("]"))
+            (trimmed.startsWith("[") && trimmed.endsWith("]"))
     }
 
     private fun defaultStatusText(code: Int): String = when (code) {

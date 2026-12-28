@@ -1,0 +1,126 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Zig",
+  "scopeName": "source.zig",
+  "fileTypes": ["zig", "zon"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#builtins" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#constants" },
+    { "include": "#numbers" },
+    { "include": "#functions" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.documentation.zig",
+          "match": "//[!/].*$"
+        },
+        {
+          "name": "comment.line.double-slash.zig",
+          "match": "//.*$"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "name": "string.quoted.double.zig",
+          "begin": "c?\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.zig",
+              "match": "\\\\(?:[nrt\\\\'\"]|x[0-9a-fA-F]{2}|u\\{[0-9a-fA-F]+\\})"
+            }
+          ]
+        },
+        {
+          "name": "string.multiline.zig",
+          "match": "c?\\\\\\\\.*$"
+        },
+        {
+          "name": "string.quoted.single.zig",
+          "match": "'(?:[^'\\\\]|\\\\(?:[nrt\\\\'\"]|x[0-9a-fA-F]{2}|u\\{[0-9a-fA-F]+\\}))'"
+        }
+      ]
+    },
+    "builtins": {
+      "patterns": [
+        {
+          "name": "support.function.builtin.zig",
+          "match": "@[A-Za-z_][A-Za-z0-9_]*"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.zig",
+          "match": "\\b(?:if|else|switch|while|for|break|continue|return|defer|errdefer|try|catch|orelse|resume|suspend|await|async|nosuspend|unreachable)\\b"
+        },
+        {
+          "name": "keyword.other.zig",
+          "match": "\\b(?:const|var|fn|struct|enum|union|error|packed|extern|export|pub|inline|noinline|comptime|threadlocal|volatile|allowzero|align|linksection|callconv|test|and|or|asm|usingnamespace|anytype|anyframe|opaque|addrspace)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "storage.type.primitive.zig",
+          "match": "\\b(?:bool|f16|f32|f64|f80|f128|void|noreturn|type|anyerror|anyopaque|comptime_int|comptime_float|usize|isize|c_char|c_short|c_ushort|c_int|c_uint|c_long|c_ulong|c_longlong|c_ulonglong|c_longdouble|[iu][1-9][0-9]*|[iu]0)\\b"
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        {
+          "name": "constant.language.zig",
+          "match": "\\b(?:true|false|null|undefined)\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.zig",
+          "match": "\\b0x[0-9a-fA-F_]+(?:\\.[0-9a-fA-F_]+)?(?:[pP][+-]?[0-9_]+)?\\b"
+        },
+        {
+          "name": "constant.numeric.binary.zig",
+          "match": "\\b0b[01_]+\\b"
+        },
+        {
+          "name": "constant.numeric.octal.zig",
+          "match": "\\b0o[0-7_]+\\b"
+        },
+        {
+          "name": "constant.numeric.decimal.zig",
+          "match": "\\b[0-9][0-9_]*(?:\\.[0-9_]+)?(?:[eE][+-]?[0-9_]+)?\\b"
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "name": "entity.name.function.zig",
+          "match": "\\b([A-Za-z_][A-Za-z0-9_]*)(?=\\s*\\()"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.zig",
+          "match": "(?:\\+\\+|\\+%|\\+\\|=|\\+=|-=|-%|--|\\*=|\\*%|/|%|==|!=|<=|>=|<<=|>>=|<<|>>|=>|\\.{2,3}|[!+\\-*/%&|^~<>]=?)"
+        }
+      ]
+    }
+  }
+}

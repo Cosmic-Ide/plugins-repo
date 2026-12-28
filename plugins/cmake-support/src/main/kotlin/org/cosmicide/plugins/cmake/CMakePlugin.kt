@@ -1,6 +1,8 @@
 package org.cosmicide.plugins.cmake
 
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.withContext
 import org.cosmicide.command.IdeCommand
 import org.cosmicide.command.registerCommands
 import org.cosmicide.core.editor.completion.CompletionItem
@@ -14,11 +16,17 @@ import org.cosmicide.plugin.api.CosmicPlugin
 import org.cosmicide.plugin.api.PluginContext
 import org.cosmicide.plugin.api.PluginSetupAction
 import org.cosmicide.plugin.api.PluginStorage
+import org.cosmicide.plugin.api.events
 import org.cosmicide.plugin.api.isPluginActive
 import org.cosmicide.plugin.api.launch
+import org.cosmicide.plugin.api.observe
 import org.cosmicide.plugin.api.plugin
 import org.cosmicide.plugin.api.register
 import org.cosmicide.plugin.api.settings
+import org.cosmicide.workspace.WorkspaceEvent
+import java.io.File
+import java.nio.file.Files
+import java.util.concurrent.ConcurrentHashMap
 import org.cosmicide.project.CommandExecutionService
 import org.cosmicide.project.CommandRequest
 import org.cosmicide.project.IdeServices
@@ -53,7 +61,6 @@ import org.cosmicide.ui.StatusBarItem
 import org.cosmicide.ui.StatusBarTone
 import org.cosmicide.ui.registerSettingsSchema
 import org.cosmicide.ui.registerStatusBarItem
-import java.io.File
 
 class CMakePlugin : CosmicPlugin by plugin(
     id = "org.cosmicide.plugins.cmake",
@@ -67,6 +74,9 @@ class CMakePlugin : CosmicPlugin by plugin(
     )
 ) {
     override fun activate(context: PluginContext) {
+        context.registerDisposable {
+            cmakeTargetCache.clear()
+        }
         context.register(
             point = ProjectExtensionPoints.TYPE_PROVIDER,
             extension = CMakeProjectTypeProvider,
@@ -79,18 +89,18 @@ class CMakePlugin : CosmicPlugin by plugin(
         )
         context.register(
             point = ProjectExtensionPoints.COMMAND_PROVIDER,
-            extension = CMakeProjectCommandProvider,
+            extension = CMakeProjectCommandProvider(context),
             priority = 350
         )
         val commandService = context.services.require(IdeServices.COMMAND_EXECUTION)
         context.register(
             point = ProjectExtensionPoints.RUN_CONFIGURATION_PROVIDER,
-            extension = CMakeRunConfigurationProvider,
+            extension = CMakeRunConfigurationProvider(context),
             priority = 350
         )
         context.register(
             point = ProjectExtensionPoints.TASK_PROVIDER,
-            extension = CMakeProjectTaskProvider,
+            extension = CMakeProjectTaskProvider(context),
             priority = 350
         )
         context.register(
@@ -111,7 +121,7 @@ class CMakePlugin : CosmicPlugin by plugin(
         context.registerSettingsSchema(
             id = "org.cosmicide.plugins.cmake.settings",
             label = "CMake",
-            description = "Configure default build type, parallel jobs, and compile_commands.json export"
+            description = "Configure default build type, generator, compilers, parallel jobs, and compile_commands.json export"
         ) {
             section("Configuration") {
                 add(
@@ -145,6 +155,26 @@ class CMakePlugin : CosmicPlugin by plugin(
                     )
                 )
                 add(
+                    PluginSettingSpec.Choice(
+                        key = "generator",
+                        title = "CMake generator (-G)",
+                        summary = "Build system generator used when configuring projects",
+                        defaultValue = "Unix Makefiles",
+                        options = listOf(
+                            PluginSettingSpec.ChoiceOption(
+                                "Unix Makefiles",
+                                "Unix Makefiles",
+                                "Standard POSIX Makefiles"
+                            ),
+                            PluginSettingSpec.ChoiceOption(
+                                "Ninja",
+                                "Ninja",
+                                "Fast incremental Ninja builds (requires ninja package)"
+                            )
+                        )
+                    )
+                )
+                add(
                     PluginSettingSpec.Text(
                         key = "buildDirectory",
                         title = "Build directory",
@@ -172,6 +202,43 @@ class CMakePlugin : CosmicPlugin by plugin(
                     )
                 )
             }
+            section("Toolchain & Flags") {
+                add(
+                    PluginSettingSpec.Text(
+                        key = "cCompiler",
+                        title = "C compiler (CMAKE_C_COMPILER)",
+                        summary = "Leave blank to auto-detect system C compiler",
+                        defaultValue = "",
+                        placeholder = "clang"
+                    )
+                )
+                add(
+                    PluginSettingSpec.Text(
+                        key = "cxxCompiler",
+                        title = "C++ compiler (CMAKE_CXX_COMPILER)",
+                        summary = "Leave blank to auto-detect system C++ compiler",
+                        defaultValue = "",
+                        placeholder = "clang++"
+                    )
+                )
+                add(
+                    PluginSettingSpec.Text(
+                        key = "extraConfigureArgs",
+                        title = "Extra configure arguments",
+                        summary = "Additional -D flags or CMake options passed during configure",
+                        defaultValue = "",
+                        placeholder = "-DBUILD_TESTING=ON"
+                    )
+                )
+            }
+        }
+        context.launch {
+            context.events.observe<WorkspaceEvent.DocumentSaved>().collect { event ->
+                val fileName = event.file.name
+                if (fileName == "CMakeLists.txt" || fileName.endsWith(".cmake") || fileName == "CMakePresets.json") {
+                    cmakeTargetCache.remove(runCatching { event.project.root.canonicalFile.path }.getOrDefault(event.project.root.absolutePath))
+                }
+            }
         }
         context.registerStatusBarItem(
             id = "org.cosmicide.plugins.cmake.statusBar",
@@ -181,8 +248,11 @@ class CMakePlugin : CosmicPlugin by plugin(
             if (!CMakeProjectTypeProvider.supports(project.root)) {
                 return@registerStatusBarItem kotlinx.coroutines.flow.flowOf(null)
             }
-            val targetCount = cmakeExecutableTargets(project.root).size
-            context.settings.observeString("buildType", "Debug").map { buildType ->
+            combine(
+                context.settings.observeString("buildType", "Debug"),
+                context.settings.observeString("generator", "Unix Makefiles")
+            ) { buildType, _ ->
+                val targetCount = cmakeExecutableTargetsCached(project.root).size
                 StatusBarItem(
                     id = "cmake.status",
                     text = "CMake · $buildType ($targetCount)",
@@ -221,11 +291,7 @@ class CMakePlugin : CosmicPlugin by plugin(
                                 ),
                                 placeholder = "Select CMake action…"
                             ) ?: return@launch
-                            val buildDir = context.settings.getString("buildDirectory", "build")
-                                .ifBlank { "build" }
-                            val jobs = context.settings.getInt("parallelJobs", 4)
-                            val exportCc =
-                                context.settings.getBoolean("exportCompileCommands", true)
+                            val cfg = cmakeConfig(context)
                             if (picked.id == "build") {
                                 context.services.get(IdeServices.TERMINAL)?.openTerminal(
                                     title = "CMake Build",
@@ -233,14 +299,14 @@ class CMakePlugin : CosmicPlugin by plugin(
                                     command = "cmake",
                                     arguments = listOf(
                                         "--build",
-                                        buildDir,
+                                        cfg.buildDir,
                                         "--parallel",
-                                        jobs.toString()
+                                        cfg.jobs.toString()
                                     )
                                 )
                             } else {
                                 context.settings.putString("buildType", picked.id)
-                                val cmd = cmakeConfigureCommand(picked.id, buildDir, exportCc)
+                                val cmd = cfg.copy(buildType = picked.id).configureCommand()
                                 context.services.get(IdeServices.TERMINAL)?.openTerminal(
                                     title = "CMake Configure (${picked.id})",
                                     workingDirectory = project.root,
@@ -287,24 +353,21 @@ class CMakePlugin : CosmicPlugin by plugin(
                     context,
                     "configureDebug",
                     "CMake: Configure (Debug)",
-                    "Configure a Debug build",
-                    cmakeConfigureCommand("Debug")
-                ),
+                    "Configure a Debug build"
+                ) { cmakeConfig(context).copy(buildType = "Debug").configureCommand() },
                 cmakeShellCommand(
                     context,
                     "configureRelease",
                     "CMake: Configure (Release)",
-                    "Configure an optimized Release build",
-                    cmakeConfigureCommand("Release")
-                ),
+                    "Configure an optimized Release build"
+                ) { cmakeConfig(context).copy(buildType = "Release").configureCommand() },
                 cmakeDirectCommand(
                     context,
                     "build",
                     "CMake: Build",
                     "Build the configured CMake project",
-                    "cmake",
-                    listOf("--build", "build", "--parallel")
-                ),
+                    "cmake"
+                ) { cfg -> listOf("--build", cfg.buildDir, "--parallel", cfg.jobs.toString()) },
                 IdeCommand(
                     id = "org.cosmicide.plugins.cmake.cmd.run",
                     title = "CMake: Build and run target",
@@ -318,7 +381,7 @@ class CMakePlugin : CosmicPlugin by plugin(
                     val project = cmdContext.project ?: return@IdeCommand
                     val ui = context.services.get(IdeServices.USER_INTERACTION)
                     val terminal = context.services.get(IdeServices.TERMINAL)
-                    val targets = cmakeExecutableTargets(project.root)
+                    val targets = withContext(Dispatchers.IO) { cmakeExecutableTargetsCached(project.root) }
                     if (targets.isEmpty()) {
                         ui?.notify(
                             "No CMake executable targets found",
@@ -342,11 +405,12 @@ class CMakePlugin : CosmicPlugin by plugin(
                         )
                         targets.firstOrNull { it.name == picked?.id } ?: return@IdeCommand
                     }
+                    val cmd = cmakeConfig(context).buildAndRunCommand(chosen.name)
                     if (terminal?.openTerminal(
                             "Run ${chosen.name}",
                             project.root,
                             "sh",
-                            listOf("-c", cmakeBuildAndRunCommand(chosen.name))
+                            listOf("-c", cmd)
                         ) != true
                     ) {
                         ui?.notify("Terminal service unavailable", NotificationSeverity.WARNING)
@@ -357,25 +421,22 @@ class CMakePlugin : CosmicPlugin by plugin(
                     "test",
                     "CMake: Run tests",
                     "Run tests registered with CTest",
-                    "ctest",
-                    listOf("--test-dir", "build", "--output-on-failure")
-                ),
+                    "ctest"
+                ) { cfg -> listOf("--test-dir", cfg.buildDir, "--output-on-failure") },
                 cmakeDirectCommand(
                     context,
                     "install",
                     "CMake: Install",
                     "Install the configured project",
-                    "cmake",
-                    listOf("--install", "build")
-                ),
+                    "cmake"
+                ) { cfg -> listOf("--install", cfg.buildDir) },
                 cmakeDirectCommand(
                     context,
                     "clean",
                     "CMake: Clean",
                     "Clean generated build outputs",
-                    "cmake",
-                    listOf("--build", "build", "--target", "clean")
-                )
+                    "cmake"
+                ) { cfg -> listOf("--build", cfg.buildDir, "--target", "clean") }
             )
         }
 
@@ -389,7 +450,7 @@ private fun cmakeShellCommand(
     key: String,
     title: String,
     description: String,
-    shellCommand: String
+    shellCommandSupplier: () -> String
 ): IdeCommand = IdeCommand(
     id = "org.cosmicide.plugins.cmake.cmd.$key",
     title = title,
@@ -403,7 +464,7 @@ private fun cmakeShellCommand(
     val project = cmdContext.project ?: return@IdeCommand
     val terminal = context.services.get(IdeServices.TERMINAL)
     val ui = context.services.get(IdeServices.USER_INTERACTION)
-    if (terminal?.openTerminal(title, project.root, "sh", listOf("-c", shellCommand)) != true) {
+    if (terminal?.openTerminal(title, project.root, "sh", listOf("-c", shellCommandSupplier())) != true) {
         ui?.notify("Terminal service unavailable", NotificationSeverity.WARNING)
     }
 }
@@ -414,7 +475,7 @@ private fun cmakeDirectCommand(
     title: String,
     description: String,
     executable: String,
-    args: List<String>
+    argsSupplier: (CMakeConfig) -> List<String>
 ): IdeCommand = IdeCommand(
     id = "org.cosmicide.plugins.cmake.cmd.$key",
     title = title,
@@ -428,12 +489,15 @@ private fun cmakeDirectCommand(
     val project = cmdContext.project ?: return@IdeCommand
     val terminal = context.services.get(IdeServices.TERMINAL)
     val ui = context.services.get(IdeServices.USER_INTERACTION)
+    val args = argsSupplier(cmakeConfig(context))
     if (terminal?.openTerminal(title, project.root, executable, args) != true) {
         ui?.notify("Terminal service unavailable", NotificationSeverity.WARNING)
     }
 }
 
-private object CMakeRunConfigurationProvider : RunConfigurationProvider {
+private class CMakeRunConfigurationProvider(
+    private val context: PluginContext
+) : RunConfigurationProvider {
     override val id = "org.cosmicide.plugins.cmake.runConfigurations"
     override val displayName = "CMake run configurations"
     override val description = "Run configurations for declared CMake executable targets"
@@ -442,11 +506,12 @@ private object CMakeRunConfigurationProvider : RunConfigurationProvider {
         CMakeProjectTypeProvider.supports(project.root)
 
     override suspend fun configurations(project: Project): List<RunConfiguration> {
-        return cmakeExecutableTargets(project.root).map { target ->
+        val cfg = cmakeConfig(context)
+        return withContext(Dispatchers.IO) { cmakeExecutableTargetsCached(project.root) }.map { target ->
             RunConfiguration(
                 id = "org.cosmicide.plugins.cmake.run.${target.commandId}",
                 name = target.name,
-                command = cmakeBuildAndRunCommand(target.name),
+                command = cfg.buildAndRunCommand(target.name),
                 workingDirectory = project.root,
                 description = "Build and run the ${target.name} executable",
                 supportsDebug = true
@@ -637,7 +702,9 @@ private object CMakeProjectCreationProvider : ProjectCreationProvider {
     }
 }
 
-private object CMakeProjectCommandProvider : ProjectCommandProvider {
+private class CMakeProjectCommandProvider(
+    private val context: PluginContext
+) : ProjectCommandProvider {
     override val id = "org.cosmicide.plugins.cmake.commands"
     override val displayName = "CMake commands"
     override val description = "Configure, build, run, test, install, and clean CMake projects"
@@ -645,7 +712,9 @@ private object CMakeProjectCommandProvider : ProjectCommandProvider {
     override fun commands(project: Project): List<ProjectCommand> {
         if (!CMakeProjectTypeProvider.supports(project.root)) return emptyList()
 
-        val executableTargets = cmakeExecutableTargets(project.root)
+        val cfg = cmakeConfig(context)
+        val quotedBuildDir = cfg.buildDir.shellQuote()
+        val executableTargets = cmakeExecutableTargetsCached(project.root)
         return buildList {
             add(
                 ProjectCommand(
@@ -654,14 +723,14 @@ private object CMakeProjectCommandProvider : ProjectCommandProvider {
                     children = listOf(
                         command(
                             name = "configure.debug",
-                            command = cmakeConfigureCommand("Debug"),
+                            command = cfg.copy(buildType = "Debug").configureCommand(),
                             label = "Debug",
                             description = "Configure a Debug build",
                             kind = ProjectCommandKind.SYNC
                         ),
                         command(
                             name = "configure.release",
-                            command = cmakeConfigureCommand("Release"),
+                            command = cfg.copy(buildType = "Release").configureCommand(),
                             label = "Release",
                             description = "Configure an optimized Release build",
                             kind = ProjectCommandKind.SYNC
@@ -672,7 +741,7 @@ private object CMakeProjectCommandProvider : ProjectCommandProvider {
             add(
                 command(
                     name = "build",
-                    command = "cmake --build build --parallel",
+                    command = "cmake --build $quotedBuildDir --parallel ${cfg.jobs}",
                     label = "Build",
                     description = "Build the configured CMake project",
                     kind = ProjectCommandKind.BUILD
@@ -686,7 +755,7 @@ private object CMakeProjectCommandProvider : ProjectCommandProvider {
                         children = executableTargets.map { target ->
                             command(
                                 name = "run.${target.commandId}",
-                                command = cmakeBuildAndRunCommand(target.name),
+                                command = cfg.buildAndRunCommand(target.name),
                                 label = target.name,
                                 description = "Build and run the ${target.name} executable",
                                 kind = ProjectCommandKind.RUN
@@ -698,7 +767,7 @@ private object CMakeProjectCommandProvider : ProjectCommandProvider {
             add(
                 command(
                     name = "test",
-                    command = "ctest --test-dir build --output-on-failure",
+                    command = "ctest --test-dir $quotedBuildDir --output-on-failure",
                     label = "Run tests",
                     description = "Run tests registered with CTest"
                 )
@@ -706,7 +775,7 @@ private object CMakeProjectCommandProvider : ProjectCommandProvider {
             add(
                 command(
                     name = "install",
-                    command = "cmake --install build",
+                    command = "cmake --install $quotedBuildDir",
                     label = "Install",
                     description = "Install the configured project"
                 )
@@ -714,7 +783,7 @@ private object CMakeProjectCommandProvider : ProjectCommandProvider {
             add(
                 command(
                     name = "clean",
-                    command = "cmake --build build --target clean",
+                    command = "cmake --build $quotedBuildDir --target clean",
                     label = "Clean",
                     description = "Clean generated build outputs"
                 )
@@ -745,18 +814,78 @@ private object CMakeProjectCommandProvider : ProjectCommandProvider {
     )
 }
 
+internal data class CMakeConfig(
+    val buildType: String,
+    val buildDir: String,
+    val jobs: Int,
+    val exportCompileCommands: Boolean,
+    val generator: String,
+    val extraConfigureArgs: String,
+    val cCompiler: String,
+    val cxxCompiler: String
+) {
+    fun configureCommand(): String = cmakeConfigureCommand(
+        buildType = buildType,
+        buildDir = buildDir,
+        exportCompileCommands = exportCompileCommands,
+        generator = generator,
+        extraConfigureArgs = extraConfigureArgs,
+        cCompiler = cCompiler,
+        cxxCompiler = cxxCompiler
+    )
+
+    fun buildAndRunCommand(target: String): String = cmakeBuildAndRunCommand(
+        target = target,
+        config = this
+    )
+}
+
+private fun cmakeConfig(context: PluginContext): CMakeConfig = CMakeConfig(
+    buildType = context.settings.getString("buildType", "Debug").trim().ifEmpty { "Debug" },
+    buildDir = context.settings.getString("buildDirectory", "build").trim().ifEmpty { "build" },
+    jobs = context.settings.getInt("parallelJobs", 4).coerceIn(1, 16),
+    exportCompileCommands = context.settings.getBoolean("exportCompileCommands", true),
+    generator = context.settings.getString("generator", "Unix Makefiles").trim().ifEmpty { "Unix Makefiles" },
+    extraConfigureArgs = context.settings.getString("extraConfigureArgs", "").trim(),
+    cCompiler = context.settings.getString("cCompiler", "").trim(),
+    cxxCompiler = context.settings.getString("cxxCompiler", "").trim()
+)
+
 private fun cmakeConfigureCommand(
     buildType: String,
     buildDir: String = "build",
-    exportCompileCommands: Boolean = true
+    exportCompileCommands: Boolean = true,
+    generator: String = "Unix Makefiles",
+    extraConfigureArgs: String = "",
+    cCompiler: String = "",
+    cxxCompiler: String = ""
 ): String {
-    val exportFlag = if (exportCompileCommands) " -DCMAKE_EXPORT_COMPILE_COMMANDS=ON" else ""
-    val linkCmd =
-        if (exportCompileCommands) " && ln -sf '$buildDir/compile_commands.json' compile_commands.json" else ""
-    return "cmake -S . -B '$buildDir' -G \"Unix Makefiles\" -DCMAKE_BUILD_TYPE=$buildType$exportFlag$linkCmd"
+    val quotedDir = buildDir.shellQuote()
+    val parts = buildList {
+        add("cmake")
+        add("-S")
+        add(".")
+        add("-B")
+        add(quotedDir)
+        add("-G")
+        add(generator.shellQuote())
+        add("-DCMAKE_BUILD_TYPE=${buildType.shellQuote()}")
+        if (exportCompileCommands) add("-DCMAKE_EXPORT_COMPILE_COMMANDS=ON")
+        if (cCompiler.isNotEmpty()) add("-DCMAKE_C_COMPILER=${cCompiler.shellQuote()}")
+        if (cxxCompiler.isNotEmpty()) add("-DCMAKE_CXX_COMPILER=${cxxCompiler.shellQuote()}")
+        splitCmakeShellArguments(extraConfigureArgs).forEach { add(it.shellQuote()) }
+    }
+    val configureCmd = parts.joinToString(" ")
+    return if (exportCompileCommands) {
+        "$configureCmd && ln -sf ${"$buildDir/compile_commands.json".shellQuote()} compile_commands.json"
+    } else {
+        configureCmd
+    }
 }
 
-private object CMakeProjectTaskProvider : ProjectTaskProvider {
+private class CMakeProjectTaskProvider(
+    private val context: PluginContext
+) : ProjectTaskProvider {
     override val id = "org.cosmicide.plugins.cmake.tasks"
     override val displayName = "CMake Tasks"
     override val description = "Configure, build, test, install, and run declared CMake targets"
@@ -764,72 +893,77 @@ private object CMakeProjectTaskProvider : ProjectTaskProvider {
     override fun supports(project: Project): Boolean =
         CMakeProjectTypeProvider.supports(project.root)
 
-    override suspend fun tasks(project: Project): List<ProjectTask> = buildList {
-        add(
-            ProjectTask(
-                "$id.configureDebug",
-                "Configure (Debug)",
-                cmakeConfigureCommand("Debug"),
-                "Configure Debug build",
-                "Configure"
-            )
-        )
-        add(
-            ProjectTask(
-                "$id.configureRelease",
-                "Configure (Release)",
-                cmakeConfigureCommand("Release"),
-                "Configure Release build",
-                "Configure"
-            )
-        )
-        add(
-            ProjectTask(
-                "$id.build",
-                "Build All",
-                "cmake --build build --parallel",
-                "Build all targets",
-                "Build"
-            )
-        )
-        cmakeExecutableTargets(project.root).forEach { target ->
+    override suspend fun tasks(project: Project): List<ProjectTask> = withContext(Dispatchers.IO) {
+        val cfg = cmakeConfig(context)
+        val quotedDir = cfg.buildDir.shellQuote()
+        val targets = cmakeExecutableTargetsCached(project.root)
+        buildList {
             add(
                 ProjectTask(
-                    id = "$id.run.${target.commandId}",
-                    label = "Run ${target.name}",
-                    command = cmakeBuildAndRunCommand(target.name),
-                    description = "Build and execute ${target.name}",
-                    group = "Run"
+                    "$id.configureDebug",
+                    "Configure (Debug)",
+                    cfg.copy(buildType = "Debug").configureCommand(),
+                    "Configure Debug build",
+                    "Configure"
+                )
+            )
+            add(
+                ProjectTask(
+                    "$id.configureRelease",
+                    "Configure (Release)",
+                    cfg.copy(buildType = "Release").configureCommand(),
+                    "Configure Release build",
+                    "Configure"
+                )
+            )
+            add(
+                ProjectTask(
+                    "$id.build",
+                    "Build All",
+                    "cmake --build $quotedDir --parallel ${cfg.jobs}",
+                    "Build all targets",
+                    "Build"
+                )
+            )
+            targets.forEach { target ->
+                add(
+                    ProjectTask(
+                        id = "$id.run.${target.commandId}",
+                        label = "Run ${target.name}",
+                        command = cfg.buildAndRunCommand(target.name),
+                        description = "Build and execute ${target.name}",
+                        group = "Run"
+                    )
+                )
+            }
+            add(
+                ProjectTask(
+                    "$id.test",
+                    "CTest",
+                    "ctest --test-dir $quotedDir --output-on-failure",
+                    "Run CTest suite",
+                    "Verification"
+                )
+            )
+            add(
+                ProjectTask(
+                    "$id.install",
+                    "Install",
+                    "cmake --install $quotedDir",
+                    "Install targets",
+                    "Lifecycle"
+                )
+            )
+            add(
+                ProjectTask(
+                    "$id.clean",
+                    "Clean",
+                    "cmake --build $quotedDir --target clean",
+                    "Clean build artifacts",
+                    "Lifecycle"
                 )
             )
         }
-        add(
-            ProjectTask(
-                "$id.test",
-                "CTest",
-                "ctest --test-dir build --output-on-failure",
-                "Run CTest suite",
-                "Verification"
-            )
-        )
-        add(
-            ProjectTask(
-                "$id.install",
-                "Install",
-                "cmake --install build",
-                "Install targets",
-                "Lifecycle"
-            )
-        )
-        add(
-            ProjectTask(
-                "$id.clean",
-                "Clean",
-                "cmake --build build --target clean",
-                "Clean build artifacts",
-                "Lifecycle"
-            )
-        )
     }
 }
 
@@ -862,13 +996,11 @@ private class CMakeProjectActionProvider(
         request: ProjectActionRequest,
         reporter: OperationReporter
     ): ProjectActionResult {
-        val buildDir = context.settings.getString("buildDirectory", "build").ifBlank { "build" }
-        val buildType = context.settings.getString("buildType", "Debug")
-        val exportCc = context.settings.getBoolean("exportCompileCommands", true)
+        val cfg = cmakeConfig(context)
         return when (request.actionId) {
             "reconfigure" -> {
-                val cmd = cmakeConfigureCommand(buildType, buildDir, exportCc)
-                reporter.report(OperationUpdate("Configuring CMake ($buildType)…\n"))
+                val cmd = cfg.configureCommand()
+                reporter.report(OperationUpdate("Configuring CMake (${cfg.buildType})…\n"))
                 val result = commands.execute(
                     CommandRequest("sh", listOf("-c", cmd), request.project.root)
                 ) { chunk ->
@@ -880,13 +1012,17 @@ private class CMakeProjectActionProvider(
                     )
                 }
                 check(result.successful) { "CMake configure failed (${result.exitCode})" }
-                ProjectActionResult("CMake configured ($buildType)", refreshProject = true)
+                ProjectActionResult("CMake configured (${cfg.buildType})", refreshProject = true)
             }
 
             "cleanBuild" -> {
-                val dir = request.project.root.resolve(buildDir)
+                val dir = request.project.root.resolve(cfg.buildDir)
                 if (dir.exists()) dir.deleteRecursively()
-                ProjectActionResult("Deleted $buildDir/", refreshProject = true)
+                val ccLink = request.project.root.resolve("compile_commands.json").toPath()
+                if (Files.isSymbolicLink(ccLink)) {
+                    runCatching { Files.deleteIfExists(ccLink) }
+                }
+                ProjectActionResult("Deleted ${cfg.buildDir}/", refreshProject = true)
             }
 
             else -> error("Unsupported CMake action: ${request.actionId}")
@@ -981,21 +1117,82 @@ private object CMakeHoverProvider : HoverProvider {
         position: TextPosition
     ): String? {
         val line = context.text.lineSequence().elementAtOrNull(position.line) ?: return null
-        val match = Regex("""^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(""").find(line) ?: return null
-        return docs[match.groupValues[1].lowercase()]
+        val match = CMAKE_HOVER_COMMAND_REGEX.find(line) ?: return null
+        val commandGroup = match.groups[1] ?: return null
+        if (position.column !in commandGroup.range) return null
+        return docs[commandGroup.value.lowercase()]
     }
 }
 
-internal fun cmakeBuildAndRunCommand(target: String): String {
-    return "if [ ! -f build/CMakeCache.txt ]; then ${cmakeConfigureCommand("Debug")}; fi && " +
-        "cmake --build build --target '$target' --parallel && " +
-        "executable=\"\$(find build \\( -type f -o -type l \\) -name '$target' " +
+internal fun cmakeBuildAndRunCommand(
+    target: String,
+    config: CMakeConfig? = null
+): String {
+    val quotedTarget = target.shellQuote()
+    val buildDir = config?.buildDir ?: "build"
+    val quotedDir = buildDir.shellQuote()
+    val jobsFlag = config?.let { "--parallel ${it.jobs}" } ?: "--parallel"
+    val configureCmd = config?.configureCommand() ?: cmakeConfigureCommand("Debug")
+    val cacheFile = "$buildDir/CMakeCache.txt".shellQuote()
+    return "if [ ! -f $cacheFile ]; then $configureCmd; fi && " +
+        "cmake --build $quotedDir --target $quotedTarget $jobsFlag && " +
+        "executable=\"\$(find $quotedDir \\( -type f -o -type l \\) -name $quotedTarget " +
         "! -path '*/CMakeFiles/*' | while IFS= read -r candidate; do " +
         "if [ -x \"\$candidate\" ]; then printf '%s\\n' \"\$candidate\"; break; fi; done)\" && " +
         "if [ -z \"\$executable\" ]; then " +
-        "echo 'Built $target but could not locate its executable.' >&2; exit 1; fi && " +
+        "printf 'Built %s but could not locate its executable.\\n' $quotedTarget >&2; exit 1; fi && " +
         "\"\$executable\""
 }
+
+private data class CMakeTargetCacheEntry(
+    val stampMs: Long,
+    val targets: List<CMakeExecutableTarget>
+)
+
+private val cmakeTargetCache = ConcurrentHashMap<String, CMakeTargetCacheEntry>()
+
+internal fun cmakeExecutableTargetsCached(projectRoot: File): List<CMakeExecutableTarget> {
+    val key = runCatching { projectRoot.canonicalFile.path }.getOrDefault(projectRoot.absolutePath)
+    val now = System.currentTimeMillis()
+    val cached = cmakeTargetCache[key]
+    if (cached != null && now - cached.stampMs < 5_000L) return cached.targets
+    return cmakeExecutableTargets(projectRoot).also { targets ->
+        cmakeTargetCache[key] = CMakeTargetCacheEntry(now, targets)
+    }
+}
+
+private fun String.shellQuote(): String = "'${replace("'", "'\"'\"'")}'"
+
+private fun splitCmakeShellArguments(raw: String): List<String> {
+    if (raw.isBlank()) return emptyList()
+    val out = mutableListOf<String>()
+    val current = StringBuilder()
+    var inSingle = false
+    var inDouble = false
+    var escaped = false
+    for (ch in raw) {
+        when {
+            escaped -> {
+                current.append(ch)
+                escaped = false
+            }
+            ch == '\\' && !inSingle -> escaped = true
+            ch == '\'' && !inDouble -> inSingle = !inSingle
+            ch == '"' && !inSingle -> inDouble = !inDouble
+            ch.isWhitespace() && !inSingle && !inDouble -> {
+                if (current.isNotEmpty()) {
+                    out += current.toString()
+                    current.setLength(0)
+                }
+            }
+            else -> current.append(ch)
+        }
+    }
+    if (current.isNotEmpty()) out += current.toString()
+    return out
+}
+
+private val CMAKE_HOVER_COMMAND_REGEX = Regex("""^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(""")
 
 internal data class CMakeExecutableTarget(
     val name: String

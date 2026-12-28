@@ -1,0 +1,3 @@
+Repository: https://github.com/gleam-lang/tree-sitter-gleam
+Commit: fa6d0d94804f1b342e175865a3dbeb316ee5115e (main)
+Generated parser sources copied from src/.

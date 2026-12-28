@@ -5,6 +5,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.cosmicide.core.editor.folding.FoldRegion
 import org.cosmicide.core.editor.gutter.GutterItem
 import org.cosmicide.core.editor.model.TextBufferListener
@@ -14,19 +22,12 @@ import org.cosmicide.core.editor.state.EditorState
 import org.cosmicide.editor.EditorSessionSubscriber
 import org.cosmicide.plugin.api.DisposableScope
 import org.cosmicide.plugins.http.engine.HttpSessionManager
+import org.cosmicide.plugins.http.model.HttpMethod
 import org.cosmicide.plugins.http.model.ParsedHttpDocument
 import org.cosmicide.plugins.http.parser.HttpFileParser
 import org.cosmicide.project.Project
 import java.io.File
 
-/**
- * Attaches to `.http` and `.rest` files in the editor to provide:
- * 1. Real-time parsing of HTTP requests (`###` blocks) and file-level `@var = value` variables
- * 2. Syntax highlighting for HTTP methods, URLs, `{{variables}}`, headers, comments, and JSON bodies
- * 3. Code folding per `###` request block
- * 4. Clickable gutter Play (`▶`) buttons on every request line that immediately execute the request
- *    and open the Response Bottom Sheet
- */
 object HttpEditorSubscriber : EditorSessionSubscriber {
 
     override val id: String = "org.cosmicide.plugins.http.editorSubscriber"
@@ -76,30 +77,47 @@ object HttpEditorSubscriber : EditorSessionSubscriber {
         if (!HttpFileParser.isHttpFile(file)) return
 
         HttpSessionManager.registerEditorState(file, editor)
+        val sessionScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        var refreshJob: Job? = null
+        var lastGutterSignature: List<Triple<String, Int, HttpMethod>> = emptyList()
 
-        fun refreshHttpDecorations() {
-            val content = editor.buffer.getText()
-            val doc = HttpSessionManager.updateParsedDocument(file, content)
-            applySyntaxHighlighting(editor, content)
-            applyFoldRegions(editor, doc)
-            applyRequestGutterButtons(editor, file, doc)
+        fun scheduleRefresh(delayMs: Long) {
+            refreshJob?.cancel()
+            refreshJob = sessionScope.launch {
+                if (delayMs > 0) delay(delayMs)
+                val content = editor.buffer.getText()
+                val doc = HttpSessionManager.updateParsedDocument(file, content)
+                val spans = computeSyntaxHighlighting(content)
+                val regions = buildFoldRegions(doc)
+                val signature = doc.requests.map { Triple(it.id, it.requestLine, it.method) }
+                withContext(Dispatchers.Main) {
+                    editor.spanManager.setPrioritySpans(HTTP_SPAN_PRIORITY, spans)
+                    editor.foldingModel.setRegions(regions)
+                    if (signature != lastGutterSignature) {
+                        lastGutterSignature = signature
+                        applyRequestGutterButtons(editor, file, doc)
+                    }
+                }
+            }
         }
 
-        refreshHttpDecorations()
+        scheduleRefresh(0L)
 
         val listener = TextBufferListener {
-            refreshHttpDecorations()
+            scheduleRefresh(180L)
         }
         editor.buffer.addListener(listener)
 
         disposables.onDispose {
+            refreshJob?.cancel()
+            sessionScope.cancel()
             editor.buffer.removeListener(listener)
             HttpSessionManager.unregisterEditorState(file, editor)
         }
     }
 
-    private fun applyFoldRegions(editor: EditorState, doc: ParsedHttpDocument) {
-        val regions = doc.requests.mapNotNull { req ->
+    private fun buildFoldRegions(doc: ParsedHttpDocument): List<FoldRegion> {
+        return doc.requests.mapNotNull { req ->
             if (req.endLine > req.requestLine) {
                 FoldRegion(
                     startLine = req.requestLine,
@@ -108,7 +126,6 @@ object HttpEditorSubscriber : EditorSessionSubscriber {
                 )
             } else null
         }
-        editor.foldingModel.setRegions(regions)
     }
 
     private fun applyRequestGutterButtons(
@@ -162,69 +179,51 @@ object HttpEditorSubscriber : EditorSessionSubscriber {
         }
     }
 
-    private fun applySyntaxHighlighting(editor: EditorState, text: String) {
-        val lines = text.split("\n")
+    private fun computeSyntaxHighlighting(text: String): Map<Int, List<Span>> {
         val spansByLine = mutableMapOf<Int, List<Span>>()
         var inBody = false
+        var lineIdx = 0
 
-        for ((lineIdx, rawLine) in lines.withIndex()) {
+        for (rawLine in text.lineSequence()) {
             val line = rawLine.trimEnd('\r')
             val trimmed = line.trim()
-            if (trimmed.isEmpty()) continue
+            if (trimmed.isEmpty()) {
+                lineIdx++
+                continue
+            }
 
             val lineSpans = mutableListOf<Span>()
 
-            // 1. Separator ### or comments # / //
             if (trimmed.startsWith("###")) {
                 inBody = false
                 lineSpans.add(Span(0, line.length, STYLE_SEPARATOR, HTTP_SPAN_PRIORITY))
                 spansByLine[lineIdx] = lineSpans
+                lineIdx++
                 continue
             }
             if (trimmed.startsWith("#") || trimmed.startsWith("//")) {
                 lineSpans.add(Span(0, line.length, STYLE_COMMENT, HTTP_SPAN_PRIORITY))
                 spansByLine[lineIdx] = lineSpans
+                lineIdx++
                 continue
             }
 
-            // 2. File variable definition: @baseUrl = https://...
             val varMatch = VARIABLE_DEF_REGEX.matchEntire(line)
             if (varMatch != null) {
                 val nameRange = varMatch.groups[1]!!.range
                 val eqRange = varMatch.groups[2]!!.range
                 val valRange = varMatch.groups[3]!!.range
-                lineSpans.add(
-                    Span(
-                        nameRange.first,
-                        nameRange.last + 1,
-                        STYLE_VARIABLE,
-                        HTTP_SPAN_PRIORITY
-                    )
-                )
-                lineSpans.add(
-                    Span(
-                        eqRange.first,
-                        eqRange.last + 1,
-                        STYLE_OPERATOR,
-                        HTTP_SPAN_PRIORITY
-                    )
-                )
+                lineSpans.add(Span(nameRange.first, nameRange.last + 1, STYLE_VARIABLE, HTTP_SPAN_PRIORITY))
+                lineSpans.add(Span(eqRange.first, eqRange.last + 1, STYLE_OPERATOR, HTTP_SPAN_PRIORITY))
                 if (!valRange.isEmpty()) {
-                    lineSpans.add(
-                        Span(
-                            valRange.first,
-                            valRange.last + 1,
-                            STYLE_STRING,
-                            HTTP_SPAN_PRIORITY
-                        )
-                    )
+                    lineSpans.add(Span(valRange.first, valRange.last + 1, STYLE_STRING, HTTP_SPAN_PRIORITY))
                 }
                 highlightTemplateVariables(line, lineSpans)
                 spansByLine[lineIdx] = lineSpans
+                lineIdx++
                 continue
             }
 
-            // 3. Request line: GET https://... HTTP/1.1
             val methodMatch = METHOD_REGEX.matchEntire(line)
             if (methodMatch != null) {
                 inBody = false
@@ -232,8 +231,7 @@ object HttpEditorSubscriber : EditorSessionSubscriber {
                 val urlRange = methodMatch.groups[2]!!.range
                 val methodToken = methodMatch.groupValues[1]
                 val methodColor =
-                    org.cosmicide.plugins.http.model.HttpMethod.fromToken(methodToken)?.badgeColor
-                        ?: Color(0xFF4ADE80)
+                    HttpMethod.fromToken(methodToken)?.badgeColor ?: Color(0xFF4ADE80)
                 lineSpans.add(
                     Span(
                         methodRange.first,
@@ -242,69 +240,34 @@ object HttpEditorSubscriber : EditorSessionSubscriber {
                         HTTP_SPAN_PRIORITY
                     )
                 )
-                lineSpans.add(
-                    Span(
-                        urlRange.first,
-                        urlRange.last + 1,
-                        STYLE_URL,
-                        HTTP_SPAN_PRIORITY
-                    )
-                )
+                lineSpans.add(Span(urlRange.first, urlRange.last + 1, STYLE_URL, HTTP_SPAN_PRIORITY))
                 methodMatch.groups[3]?.range?.let { verRange ->
-                    lineSpans.add(
-                        Span(
-                            verRange.first,
-                            verRange.last + 1,
-                            STYLE_HTTP_VER,
-                            HTTP_SPAN_PRIORITY
-                        )
-                    )
+                    lineSpans.add(Span(verRange.first, verRange.last + 1, STYLE_HTTP_VER, HTTP_SPAN_PRIORITY))
                 }
                 highlightTemplateVariables(line, lineSpans)
                 spansByLine[lineIdx] = lineSpans
+                lineIdx++
                 continue
             }
 
-            // 4. Header line (when not inside JSON body)
             if (!inBody && !trimmed.startsWith("{") && !trimmed.startsWith("[")) {
                 val headerMatch = HEADER_REGEX.matchEntire(line)
                 if (headerMatch != null) {
                     val keyRange = headerMatch.groups[1]!!.range
                     val colonRange = headerMatch.groups[2]!!.range
                     val valRange = headerMatch.groups[3]!!.range
-                    lineSpans.add(
-                        Span(
-                            keyRange.first,
-                            keyRange.last + 1,
-                            STYLE_HEADER_KEY,
-                            HTTP_SPAN_PRIORITY
-                        )
-                    )
-                    lineSpans.add(
-                        Span(
-                            colonRange.first,
-                            colonRange.last + 1,
-                            STYLE_OPERATOR,
-                            HTTP_SPAN_PRIORITY
-                        )
-                    )
+                    lineSpans.add(Span(keyRange.first, keyRange.last + 1, STYLE_HEADER_KEY, HTTP_SPAN_PRIORITY))
+                    lineSpans.add(Span(colonRange.first, colonRange.last + 1, STYLE_OPERATOR, HTTP_SPAN_PRIORITY))
                     if (!valRange.isEmpty()) {
-                        lineSpans.add(
-                            Span(
-                                valRange.first,
-                                valRange.last + 1,
-                                STYLE_STRING,
-                                HTTP_SPAN_PRIORITY
-                            )
-                        )
+                        lineSpans.add(Span(valRange.first, valRange.last + 1, STYLE_STRING, HTTP_SPAN_PRIORITY))
                     }
                     highlightTemplateVariables(line, lineSpans)
                     spansByLine[lineIdx] = lineSpans
+                    lineIdx++
                     continue
                 }
             }
 
-            // 5. JSON / Body highlighting
             if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
                 inBody = true
             }
@@ -332,9 +295,10 @@ object HttpEditorSubscriber : EditorSessionSubscriber {
             if (lineSpans.isNotEmpty()) {
                 spansByLine[lineIdx] = lineSpans
             }
+            lineIdx++
         }
 
-        editor.spanManager.setPrioritySpans(HTTP_SPAN_PRIORITY, spansByLine)
+        return spansByLine
     }
 
     private fun highlightTemplateVariables(line: String, spans: MutableList<Span>) {

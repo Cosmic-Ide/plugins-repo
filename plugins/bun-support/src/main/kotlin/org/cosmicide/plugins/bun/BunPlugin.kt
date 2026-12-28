@@ -52,6 +52,7 @@ import org.cosmicide.ui.registerSettingsSchema
 import org.cosmicide.ui.registerStatusBarItem
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 class BunPlugin : CosmicPlugin by plugin(
     id = "org.cosmicide.plugins.bun",
@@ -67,34 +68,35 @@ class BunPlugin : CosmicPlugin by plugin(
     override fun activate(context: PluginContext) {
         val commandService = context.services.require(IdeServices.COMMAND_EXECUTION)
 
+        val typeProvider = BunProjectTypeProvider(context)
         context.register(
             point = ProjectExtensionPoints.TYPE_PROVIDER,
-            extension = BunProjectTypeProvider,
+            extension = typeProvider,
             priority = 360
         )
         context.register(
             point = ProjectExtensionPoints.CREATION_PROVIDER,
-            extension = BunProjectCreationProvider(commandService),
+            extension = BunProjectCreationProvider(commandService, typeProvider),
             priority = 360
         )
         context.register(
             point = ProjectExtensionPoints.COMMAND_PROVIDER,
-            extension = BunProjectCommandProvider,
+            extension = BunProjectCommandProvider(context, typeProvider),
             priority = 360
         )
         context.register(
             point = ProjectExtensionPoints.RUN_CONFIGURATION_PROVIDER,
-            extension = BunRunConfigurationProvider,
+            extension = BunRunConfigurationProvider(context, typeProvider),
             priority = 360
         )
         context.register(
             point = ProjectExtensionPoints.TASK_PROVIDER,
-            extension = BunProjectTaskProvider,
+            extension = BunProjectTaskProvider(context, typeProvider),
             priority = 360
         )
         context.register(
             point = ProjectExtensionPoints.ACTION_PROVIDER,
-            extension = BunProjectActionProvider(commandService),
+            extension = BunProjectActionProvider(commandService, typeProvider),
             priority = 360
         )
         context.register(
@@ -110,14 +112,14 @@ class BunPlugin : CosmicPlugin by plugin(
         context.registerSettingsSchema(
             id = "org.cosmicide.plugins.bun.settings",
             label = "Bun Runtime",
-            description = "Configure Bun runtime flags for executing TypeScript and JavaScript files"
+            description = "Configure Bun runtime flags and project detection behavior"
         ) {
             section("Runtime Flags") {
                 add(
                     PluginSettingSpec.Toggle(
                         key = "hotReload",
                         title = "Enable --hot reloading",
-                        summary = "Pass --hot when running files with Bun",
+                        summary = "Pass --hot when running scripts and files with Bun",
                         defaultValue = false
                     )
                 )
@@ -129,6 +131,25 @@ class BunPlugin : CosmicPlugin by plugin(
                         defaultValue = false
                     )
                 )
+                add(
+                    PluginSettingSpec.Text(
+                        key = "extraBunArgs",
+                        title = "Extra Bun arguments",
+                        summary = "Additional CLI flags prepended to bun run/dev invocations",
+                        defaultValue = "",
+                        placeholder = "--watch"
+                    )
+                )
+            }
+            section("Project Detection") {
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = "matchAllPackageJson",
+                        title = "Match any package.json project as Bun",
+                        summary = "If disabled, only projects with bun.lock, bun.lockb, or bunfig.toml register as Bun",
+                        defaultValue = false
+                    )
+                )
             }
         }
         context.registerStatusBarItem(
@@ -136,7 +157,7 @@ class BunPlugin : CosmicPlugin by plugin(
             displayName = "Bun Status"
         ) { statusContext ->
             val project = statusContext.project
-            if (!BunProjectTypeProvider.supports(project.root)) return@registerStatusBarItem flowOf(
+            if (!typeProvider.supports(project.root)) return@registerStatusBarItem flowOf(
                 null
             )
             flowOf(
@@ -173,7 +194,7 @@ class BunPlugin : CosmicPlugin by plugin(
                             val args = when (picked.id) {
                                 "__install" -> listOf("install")
                                 "__test" -> listOf("test")
-                                else -> listOf("run", picked.id)
+                                else -> bunRuntimeFlags(context) + listOf("run", picked.id)
                             }
                             context.services.get(IdeServices.TERMINAL)?.openTerminal(
                                 title = picked.label,
@@ -193,7 +214,7 @@ class BunPlugin : CosmicPlugin by plugin(
             priority = 360
         ) { cmdContext ->
             val project = cmdContext.project ?: return@registerCommands emptyList()
-            if (!BunProjectTypeProvider.supports(project.root)) return@registerCommands emptyList()
+            if (!typeProvider.supports(project.root)) return@registerCommands emptyList()
             val runInTerminal: (String, List<String>) -> Unit = { title, args ->
                 context.services.get(IdeServices.TERMINAL)?.openTerminal(
                     title = title,
@@ -214,7 +235,7 @@ class BunPlugin : CosmicPlugin by plugin(
                     title = "Bun: Start Dev Server",
                     category = "Bun",
                     description = "Run bun dev in the project root"
-                ) { runInTerminal("bun dev", listOf("dev")) },
+                ) { runInTerminal("bun dev", bunRuntimeFlags(context) + "dev") },
                 IdeCommand(
                     id = "org.cosmicide.plugins.bun.cmd.build",
                     title = "Bun: Build Project",
@@ -226,7 +247,7 @@ class BunPlugin : CosmicPlugin by plugin(
                     title = "Bun: Start Production Server",
                     category = "Bun",
                     description = "Run bun start in the project root"
-                ) { runInTerminal("bun start", listOf("start")) },
+                ) { runInTerminal("bun start", bunRuntimeFlags(context) + "start") },
                 IdeCommand(
                     id = "org.cosmicide.plugins.bun.cmd.test",
                     title = "Bun: Run Tests",
@@ -240,7 +261,9 @@ class BunPlugin : CosmicPlugin by plugin(
     }
 }
 
-private object BunProjectTypeProvider : ProjectTypeProvider {
+private class BunProjectTypeProvider(
+    private val context: PluginContext
+) : ProjectTypeProvider {
     override val id = "org.cosmicide.plugins.bun.projectType"
     override val displayName = "Bun projects"
     override val description = "Recognizes Bun JavaScript/TypeScript projects"
@@ -248,14 +271,20 @@ private object BunProjectTypeProvider : ProjectTypeProvider {
     override val fileExtension = "ts"
 
     override fun supports(projectRoot: File): Boolean {
-        return projectRoot.resolve("package.json").isFile || projectRoot.resolve("bun.lockb").isFile || projectRoot.resolve(
-            "bun.lock"
-        ).isFile
+        if (projectRoot.resolve("bun.lockb").isFile ||
+            projectRoot.resolve("bun.lock").isFile ||
+            projectRoot.resolve("bunfig.toml").isFile
+        ) {
+            return true
+        }
+        return context.settings.getBoolean("matchAllPackageJson", false) &&
+                projectRoot.resolve("package.json").isFile
     }
 }
 
 private class BunProjectCreationProvider(
-    private val commands: CommandExecutionService
+    private val commands: CommandExecutionService,
+    private val typeProvider: BunProjectTypeProvider
 ) : ProjectCreationProvider {
     override val id = "org.cosmicide.plugins.bun.createProject"
     override val displayName = "New Bun project"
@@ -373,7 +402,7 @@ private class BunProjectCreationProvider(
         }
 
         return ProjectCreationResult(
-            project = BunProjectTypeProvider.project(root),
+            project = typeProvider.project(root),
             message = "Bun project created successfully"
         )
     }
@@ -399,86 +428,20 @@ private class BunProjectCreationProvider(
         template: String, name: String, values: Map<String, String>
     ): List<String> {
         val lang = values["language"] ?: "ts"
+        fun vitePipeCommand(viteTemplate: String): List<String> = listOf(
+            "sh",
+            "-c",
+            "yes '' | bun create vite ${name.shellQuote()} --template ${viteTemplate.shellQuote()}"
+        )
 
         return when (template) {
-            "vite" -> listOf(
-                "yes",
-                "|",
-                "bun",
-                "create",
-                "vite",
-                name,
-                "--template",
-                if (lang == "ts") "vanilla-ts" else "vanilla"
-            )
-
-            "react" -> listOf(
-                "yes",
-                "|",
-                "bun",
-                "create",
-                "vite",
-                name,
-                "--template",
-                if (lang == "ts") "react-ts" else "react"
-            )
-
-            "vue" -> listOf(
-                "yes",
-                "|",
-                "bun",
-                "create",
-                "vite",
-                name,
-                "--template",
-                if (lang == "ts") "vue-ts" else "vue"
-            )
-
-            "svelte" -> listOf(
-                "yes",
-                "|",
-                "bun",
-                "create",
-                "vite",
-                name,
-                "--template",
-                if (lang == "ts") "svelte-ts" else "svelte"
-            )
-
-            "lit" -> listOf(
-                "yes",
-                "|",
-                "bun",
-                "create",
-                "vite",
-                name,
-                "--template",
-                if (lang == "ts") "lit-ts" else "lit"
-            )
-
-
-            "solid" -> listOf(
-                "yes",
-                "|",
-                "bun",
-                "create",
-                "vite",
-                name,
-                "--template",
-                if (lang == "ts") "solid-ts" else "solid"
-            )
-
-
-            "qwik" -> listOf(
-                "yes",
-                "|",
-                "bun",
-                "create",
-                "vite",
-                name,
-                "--template",
-                if (lang == "ts") "qwik-ts" else "qwik"
-            )
+            "vite" -> vitePipeCommand(if (lang == "ts") "vanilla-ts" else "vanilla")
+            "react" -> vitePipeCommand(if (lang == "ts") "react-ts" else "react")
+            "vue" -> vitePipeCommand(if (lang == "ts") "vue-ts" else "vue")
+            "svelte" -> vitePipeCommand(if (lang == "ts") "svelte-ts" else "svelte")
+            "lit" -> vitePipeCommand(if (lang == "ts") "lit-ts" else "lit")
+            "solid" -> vitePipeCommand(if (lang == "ts") "solid-ts" else "solid")
+            "qwik" -> vitePipeCommand(if (lang == "ts") "qwik-ts" else "qwik")
 
             "next" -> {
                 val appRouter = if (values["next_app_router"] == "no") "--no-app" else "--app"
@@ -519,14 +482,18 @@ private class BunProjectCreationProvider(
     }
 }
 
-private object BunProjectCommandProvider : ProjectCommandProvider {
+private class BunProjectCommandProvider(
+    private val context: PluginContext,
+    private val typeProvider: BunProjectTypeProvider
+) : ProjectCommandProvider {
     override val id = "org.cosmicide.plugins.bun.commands"
     override val displayName = "Bun commands"
     override val description =
         "bun install, bun dev, bun run build, bun start, and bun test commands"
 
     override fun commands(project: Project): List<ProjectCommand> {
-        if (!BunProjectTypeProvider.supports(project.root)) return emptyList()
+        if (!typeProvider.supports(project.root)) return emptyList()
+        val flags = bunRuntimeFlagsString(context)
 
         return buildList {
             add(
@@ -542,7 +509,7 @@ private object BunProjectCommandProvider : ProjectCommandProvider {
                 ProjectCommand(
                     id = "$id.dev",
                     label = "bun dev",
-                    command = "bun dev",
+                    command = "bun${flags} dev",
                     description = "Start development server",
                     kind = ProjectCommandKind.RUN
                 )
@@ -560,7 +527,7 @@ private object BunProjectCommandProvider : ProjectCommandProvider {
                 ProjectCommand(
                     id = "$id.start",
                     label = "bun start",
-                    command = "bun start",
+                    command = "bun${flags} start",
                     description = "Start production server",
                     kind = ProjectCommandKind.RUN
                 )
@@ -578,27 +545,31 @@ private object BunProjectCommandProvider : ProjectCommandProvider {
     }
 }
 
-private object BunRunConfigurationProvider : RunConfigurationProvider {
+private class BunRunConfigurationProvider(
+    private val context: PluginContext,
+    private val typeProvider: BunProjectTypeProvider
+) : RunConfigurationProvider {
     override val id = "org.cosmicide.plugins.bun.runConfigs"
     override val displayName = "Bun Run Configurations"
     override val description = "Run dev, start, and test configurations for Bun projects"
 
-    override fun supports(project: Project): Boolean = BunProjectTypeProvider.supports(project.root)
+    override fun supports(project: Project): Boolean = typeProvider.supports(project.root)
 
     override suspend fun configurations(project: Project): List<RunConfiguration> {
         if (!supports(project)) return emptyList()
+        val flags = bunRuntimeFlagsString(context)
         return listOf(
             RunConfiguration(
                 id = "$id.dev",
                 name = "bun dev",
-                command = "bun dev",
+                command = "bun${flags} dev",
                 workingDirectory = project.root,
                 description = "Start Bun development server"
             ),
             RunConfiguration(
                 id = "$id.start",
                 name = "bun start",
-                command = "bun start",
+                command = "bun${flags} start",
                 workingDirectory = project.root,
                 description = "Start Bun production server"
             ),
@@ -621,65 +592,109 @@ private val INSTALL_COMMAND = $$"""
     elif [ -f "$HOME/.bashrc" ]; then
         . "$HOME/.bashrc"
     fi
-    command -v bun >/dev/null 2>&1 && bun upgrade --canary || true
+    command -v bun >/dev/null 2>&1 && bun upgrade || true
 """.trimIndent()
+
+private data class BunPkgCacheEntry(
+    val lastModified: Long,
+    val length: Long,
+    val scripts: List<Pair<String, String>>
+)
+
+private val bunPkgCache = ConcurrentHashMap<String, BunPkgCacheEntry>()
 
 private fun bunPackageScripts(root: File): List<Pair<String, String>> {
     val pkg = root.resolve("package.json")
     if (!pkg.isFile) return emptyList()
-    return runCatching {
+    val key = runCatching { pkg.canonicalFile.path }.getOrDefault(pkg.absolutePath)
+    val mtime = pkg.lastModified()
+    val size = pkg.length()
+    bunPkgCache[key]?.takeIf { it.lastModified == mtime && it.length == size }?.let { return it.scripts }
+    val parsed = runCatching {
         val scripts = JSONObject(pkg.readText()).optJSONObject("scripts") ?: return emptyList()
-        scripts.keys().asSequence().map { key -> key to scripts.optString(key) }.toList()
+        scripts.keys().asSequence().map { k -> k to scripts.optString(k) }.toList()
     }.getOrDefault(emptyList())
+    bunPkgCache[key] = BunPkgCacheEntry(mtime, size, parsed)
+    return parsed
 }
 
-private fun bunRunFileArgs(context: PluginContext, relativePath: String): List<String> = buildList {
+private fun bunRuntimeFlags(context: PluginContext): List<String> = buildList {
     if (context.settings.getBoolean("hotReload", false)) add("--hot")
     if (context.settings.getBoolean("smolMode", false)) add("--smol")
+    val extra = context.settings.getString("extraBunArgs", "").trim()
+    if (extra.isNotEmpty()) {
+        addAll(extra.split(Regex("\\s+")))
+    }
+}
+
+private fun bunRuntimeFlagsString(context: PluginContext): String {
+    val flags = bunRuntimeFlags(context)
+    return if (flags.isEmpty()) "" else flags.joinToString(" ", prefix = " ") { it.shellQuote() }
+}
+
+private fun String.shellQuote(): String = "'${replace("'", "'\"'\"'")}'"
+
+private fun bunRunFileArgs(context: PluginContext, relativePath: String): List<String> = buildList {
+    addAll(bunRuntimeFlags(context))
     add("run")
     add(relativePath)
 }
 
-private object BunProjectTaskProvider : ProjectTaskProvider {
+private class BunProjectTaskProvider(
+    private val context: PluginContext,
+    private val typeProvider: BunProjectTypeProvider
+) : ProjectTaskProvider {
     override val id = "org.cosmicide.plugins.bun.tasks"
     override val displayName = "Bun Scripts & Tasks"
 
-    override fun supports(project: Project): Boolean = BunProjectTypeProvider.supports(project.root)
+    override fun supports(project: Project): Boolean = typeProvider.supports(project.root)
 
-    override suspend fun tasks(project: Project): List<ProjectTask> = buildList {
-        add(
-            ProjectTask(
-                "$id.install",
-                "bun install",
-                "bun install",
-                "Install dependencies",
-                "Dependencies"
+    override suspend fun tasks(project: Project): List<ProjectTask> {
+        val flags = bunRuntimeFlagsString(context)
+        return buildList {
+            add(
+                ProjectTask(
+                    "$id.install",
+                    "bun install",
+                    "bun install",
+                    "Install dependencies",
+                    "Dependencies"
+                )
             )
-        )
-        add(ProjectTask("$id.test", "bun test", "bun test", "Run Bun test suite", "Verification"))
-        add(
-            ProjectTask(
-                "$id.update",
-                "bun update",
-                "bun update",
-                "Update dependencies",
-                "Dependencies"
+            add(ProjectTask("$id.test", "bun test", "bun test", "Run Bun test suite", "Verification"))
+            add(
+                ProjectTask(
+                    "$id.update",
+                    "bun update",
+                    "bun update",
+                    "Update dependencies",
+                    "Dependencies"
+                )
             )
-        )
-        bunPackageScripts(project.root).forEach { (name, cmd) ->
-            add(ProjectTask("$id.script.$name", "bun run $name", "bun run $name", cmd, "Scripts"))
+            bunPackageScripts(project.root).forEach { (name, cmd) ->
+                add(
+                    ProjectTask(
+                        "$id.script.$name",
+                        "bun run $name",
+                        "bun$flags run ${name.shellQuote()}",
+                        cmd,
+                        "Scripts"
+                    )
+                )
+            }
         }
     }
 }
 
 private class BunProjectActionProvider(
-    private val commands: CommandExecutionService
+    private val commands: CommandExecutionService,
+    private val typeProvider: BunProjectTypeProvider
 ) : ProjectActionProvider {
     override val id = "org.cosmicide.plugins.bun.actions"
     override val displayName = "Bun Actions"
 
     override fun actions(project: Project): List<ProjectAction> {
-        if (!BunProjectTypeProvider.supports(project.root)) return emptyList()
+        if (!typeProvider.supports(project.root)) return emptyList()
         return listOf(
             ProjectAction("install", "Bun: Install dependencies", "Run bun install"),
             ProjectAction("update", "Bun: Update dependencies", "Run bun update"),

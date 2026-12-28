@@ -1,0 +1,4 @@
+Generated C++ Tree-sitter parser from https://github.com/tree-sitter/tree-sitter-cpp
+Repository: https://github.com/tree-sitter/tree-sitter-cpp
+Default branch commit: c009222808634c1014f82438d4883753516a2c24
+Files: src/parser.c, src/scanner.c, src/tree_sitter/*.h, LICENSE

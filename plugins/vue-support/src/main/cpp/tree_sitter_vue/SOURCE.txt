@@ -1,0 +1,7 @@
+Generated Vue Tree-sitter parser.
+Repository: https://github.com/tree-sitter-grammars/tree-sitter-vue
+Default branch: main
+Commit: ce8011a414fdf8091f4e4071752efc376f4afb08
+Symbol: tree_sitter_vue
+Source path: src
+Note: tag.h is vendored from src/ because scanner.c includes it.

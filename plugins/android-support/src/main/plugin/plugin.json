@@ -32,6 +32,7 @@
     "ui.settings",
     "ui.statusBar",
     "ui.notifications",
+    "editor.events",
     "project.actions",
     "project.tasks",
     "commands.register",

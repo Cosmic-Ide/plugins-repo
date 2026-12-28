@@ -33,6 +33,7 @@
     "ui.notifications",
     "commands.register",
     "workspace.read",
+    "workspace.write",
     "process.execute"
   ]
 }

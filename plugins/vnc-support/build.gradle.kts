@@ -57,6 +57,9 @@ dependencies {
     compileOnly(kotlin("stdlib"))
     compileOnly("androidx.activity:activity-compose:1.13.0")
     compileOnly("androidx.compose.material3:material3:1.5.0-beta02")
+    testImplementation("org.invokevirtual.cosmicide:ide-api:3.0.1-SNAPSHOT")
+    testImplementation(kotlin("stdlib"))
+    testImplementation("junit:junit:4.13.2")
 }
 
 configurations.named("implementation") {

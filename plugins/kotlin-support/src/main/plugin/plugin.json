@@ -1,0 +1,36 @@
+{
+  "schemaVersion": 1,
+  "id": "org.cosmicide.plugins.kotlin",
+  "name": "Kotlin Language Support",
+  "version": "1.0.0",
+  "entryClass": "org.cosmicide.plugins.kotlin.KotlinPlugin",
+  "description": "Kotlin editing powered by the official JetBrains Kotlin language server with native Tree-sitter syntax highlighting.",
+  "detailedDescription": "## Kotlin language support\n\nEdit `.kt` and `.kts` files with the official **Kotlin Language Server** from JetBrains.\n\n### Features\n\n- Completion, diagnostics, navigation, refactoring, and hover from Kotlin LSP\n- Gradle and Maven project import support\n- Native Tree-sitter syntax highlighting for Kotlin and Kotlin scripts\n- Command Palette actions for installing the language server and editing its startup arguments\n\n### Startup arguments\n\nUse **Kotlin: Edit LSP Startup Arguments** or the Kotlin settings screen to add arguments after the required `--stdio` flag. Changes apply to new Kotlin language-server sessions.\n\n### Setup\n\nAfter installation, run **Install Kotlin LSP** once to download the standalone language server.",
+  "author": "Cosmic IDE",
+  "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/kotlin-support",
+  "classPath": [
+    "plugin.apk"
+  ],
+  "compatibility": {
+    "pluginApi": {
+      "minInclusive": "1.1.0",
+      "maxExclusive": "2.0.0"
+    },
+    "ideApi": {
+      "minInclusive": "1.1.0",
+      "maxExclusive": "2.0.0"
+    }
+  },
+  "dependencies": [],
+  "capabilities": [
+    "editor.lsp",
+    "editor.treesitter",
+    "editor.formatter",
+    "commands.register",
+    "process.execute",
+    "terminal.open",
+    "ui.statusBar",
+    "ui.settings",
+    "ui.notifications"
+  ]
+}

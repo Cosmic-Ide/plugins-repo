@@ -1,0 +1,6 @@
+Generated Markdown (block grammar) Tree-sitter parser.
+Repository: https://github.com/tree-sitter-grammars/tree-sitter-markdown
+Default branch: split_parser
+Commit: 41ff24a6c775492c543b09228aeb98d1cd2b3a0f
+Symbol: tree_sitter_markdown
+Source path: tree-sitter-markdown/src

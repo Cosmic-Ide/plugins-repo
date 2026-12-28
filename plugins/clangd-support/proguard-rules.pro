@@ -3,4 +3,6 @@
     public *;
 }
 
--dontwarn kotlinx.serialization.**
+-keep class org.cosmicide.plugins.clangd.ClangdTreeSitterNative {
+    public *;
+}

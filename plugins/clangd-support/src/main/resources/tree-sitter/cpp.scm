@@ -1,122 +1,158 @@
-; Keywords
-[
-  "auto"
-  "break"
-  "case"
-  "catch"
-  "class"
-  "co_await"
-  "co_return"
-  "co_yield"
-  "concept"
-  "const"
-  "consteval"
-  "constexpr"
-  "constinit"
-  "continue"
-  "decltype"
-  "default"
-  "delete"
-  "do"
-  "dynamic_cast"
-  "else"
-  "enum"
-  "explicit"
-  "export"
-  "extern"
-  "final"
-  "for"
-  "friend"
-  "goto"
-  "if"
-  "inline"
-  "mutable"
-  "namespace"
-  "new"
-  "noexcept"
-  "operator"
-  "override"
-  "private"
-  "protected"
-  "public"
-  "register"
-  "reinterpret_cast"
-  "requires"
-  "return"
-  "sizeof"
-  "static"
-  "static_assert"
-  "static_cast"
-  "struct"
-  "switch"
-  "template"
-  "this"
-  "thread_local"
-  "throw"
-  "try"
-  "typedef"
-  "typeid"
-  "typename"
-  "union"
-  "using"
-  "virtual"
-  "volatile"
-  "while"
-] @keyword
+; Base C highlights (Tree-sitter queries do not auto-inherit c.scm)
 
-[
-  "true"
-  "false"
-  "nullptr"
-  "NULL"
-] @constant.builtin
+(identifier) @variable
 
-; Types
-(primitive_type) @type.builtin
+((identifier) @constant
+ (#match? @constant "^[A-Z][A-Z\\d_]*$"))
+
+"break" @keyword
+"case" @keyword
+"const" @keyword
+"continue" @keyword
+"default" @keyword
+"do" @keyword
+"else" @keyword
+"enum" @keyword
+"extern" @keyword
+"for" @keyword
+"if" @keyword
+"inline" @keyword
+"return" @keyword
+"sizeof" @keyword
+"static" @keyword
+"struct" @keyword
+"switch" @keyword
+"typedef" @keyword
+"union" @keyword
+"volatile" @keyword
+"while" @keyword
+
+"#define" @keyword
+"#elif" @keyword
+"#else" @keyword
+"#endif" @keyword
+"#if" @keyword
+"#ifdef" @keyword
+"#ifndef" @keyword
+"#include" @keyword
+(preproc_directive) @keyword
+
+"--" @operator
+"-" @operator
+"-=" @operator
+"->" @operator
+"=" @operator
+"!=" @operator
+"*" @operator
+"&" @operator
+"&&" @operator
+"+" @operator
+"++" @operator
+"+=" @operator
+"<" @operator
+"==" @operator
+">" @operator
+"||" @operator
+
+"." @delimiter
+";" @delimiter
+
+(string_literal) @string
+(system_lib_string) @string
+
+(null) @constant
+(number_literal) @number
+(char_literal) @number
+
+(field_identifier) @property
+(statement_identifier) @label
 (type_identifier) @type
-(template_type name: (type_identifier) @type)
-(namespace_identifier) @namespace
+(primitive_type) @type
+(sized_type_specifier) @type
 
-; Preprocessor
-(preproc_directive) @keyword.control
-(preproc_include) @include
-(preproc_def name: (identifier) @constant.macro)
-(preproc_function_def name: (identifier) @function.macro)
+(call_expression
+  function: (identifier) @function)
+(call_expression
+  function: (field_expression
+    field: (field_identifier) @function))
+(function_declarator
+  declarator: (identifier) @function)
+(preproc_function_def
+  name: (identifier) @function.special)
 
-; Functions & Methods
-(function_declarator declarator: (identifier) @function)
-(function_declarator declarator: (field_identifier) @function.method)
-(function_declarator declarator: (destructor_name) @function.method)
-(call_expression function: (identifier) @function.call)
-(call_expression function: (field_expression field: (field_identifier) @function.call))
-(call_expression function: (qualified_identifier name: (identifier) @function.call))
-
-; Comments
 (comment) @comment
 
-; Strings & Chars
+; Functions
+
+(call_expression
+  function: (qualified_identifier
+    name: (identifier) @function))
+
+(template_function
+  name: (identifier) @function)
+
+(template_method
+  name: (field_identifier) @function)
+
+(function_declarator
+  declarator: (qualified_identifier
+    name: (identifier) @function))
+
+(function_declarator
+  declarator: (field_identifier) @function)
+
+; Types
+
+((namespace_identifier) @type
+ (#match? @type "^[A-Z]"))
+
+(auto) @type
+
+; Constants
+
+(this) @variable.builtin
+(null "nullptr" @constant)
+
+; Modules
+(module_name
+  (identifier) @module)
+
+; Keywords
+
 [
-  (string_literal)
-  (system_lib_string)
-  (raw_string_literal)
-] @string
-(char_literal) @character
-(escape_sequence) @string.escape
+ "catch"
+ "class"
+ "co_await"
+ "co_return"
+ "co_yield"
+ "constexpr"
+ "constinit"
+ "consteval"
+ "delete"
+ "explicit"
+ "final"
+ "friend"
+ "mutable"
+ "namespace"
+ "noexcept"
+ "new"
+ "override"
+ "private"
+ "protected"
+ "public"
+ "template"
+ "throw"
+ "try"
+ "typename"
+ "using"
+ "concept"
+ "requires"
+ "virtual"
+ "import"
+ "export"
+ "module"
+] @keyword
 
-; Numbers
-(number_literal) @number
+; Strings
 
-; Parameters & Properties
-(parameter_declaration declarator: (identifier) @variable.parameter)
-(field_identifier) @property
-
-; Operators
-[
-  "+" "-" "*" "/" "%" "=" "+=" "-=" "*=" "/=" "%="
-  "==" "!=" "<" "<=" ">" ">=" "&&" "||" "!" "~" "&" "|" "^" "<<" ">>"
-  "++" "--" "->" "." "::" "<=>"
-] @operator
-
-; Delimiters
-[ ";" "," ":" ] @punctuation.delimiter
-[ "(" ")" "[" "]" "{" "}" ] @punctuation.bracket
+(raw_string_literal) @string

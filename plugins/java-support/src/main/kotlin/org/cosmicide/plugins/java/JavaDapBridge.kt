@@ -11,8 +11,11 @@ internal object JavaDapBridge {
     fun ensureScript(dir: File): File {
         dir.mkdirs()
         val scriptFile = File(dir, "cosmic_java_jdb_dap.py")
-        scriptFile.writeText(SCRIPT_SOURCE)
-        scriptFile.setExecutable(true)
+        val existing = if (scriptFile.isFile) runCatching { scriptFile.readText() }.getOrNull() else null
+        if (existing != SCRIPT_SOURCE) {
+            scriptFile.writeText(SCRIPT_SOURCE)
+            scriptFile.setExecutable(true)
+        }
         return scriptFile
     }
 

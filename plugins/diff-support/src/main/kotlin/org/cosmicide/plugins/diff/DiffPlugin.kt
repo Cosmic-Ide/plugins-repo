@@ -1,26 +1,45 @@
 package org.cosmicide.plugins.diff
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.text.selection.SelectionContainer
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.withContext
 import org.cosmicide.command.IdeCommand
 import org.cosmicide.command.registerCommands
 import org.cosmicide.core.editor.folding.FoldRegion
@@ -79,12 +98,24 @@ class DiffPlugin : CosmicPlugin by plugin(id = "org.cosmicide.plugins.diff") {
         context.registerSettingsSchema(
             id = "org.cosmicide.plugins.diff.settings",
             label = "Diff & Patch",
-            description = "Configure unified diff preview rendering options"
+            description = "Configure unified/side-by-side diff preview rendering options"
         ) {
-            section("Preview Appearance") {
+            section("Preview Layout") {
+                add(
+                    PluginSettingSpec.Choice(
+                        key = KEY_VIEW_MODE,
+                        title = "Default diff view mode",
+                        summary = "Render changes inline (unified) or in split columns (side-by-side)",
+                        defaultValue = VIEW_UNIFIED,
+                        options = listOf(
+                            PluginSettingSpec.ChoiceOption(VIEW_UNIFIED, "Unified"),
+                            PluginSettingSpec.ChoiceOption(VIEW_SIDE_BY_SIDE, "Side-by-Side")
+                        )
+                    )
+                )
                 add(
                     PluginSettingSpec.Toggle(
-                        key = "showLineNumbers",
+                        key = KEY_SHOW_LINE_NUMBERS,
                         title = "Show old and new line numbers",
                         summary = "Display line number columns in the diff preview",
                         defaultValue = true
@@ -92,10 +123,30 @@ class DiffPlugin : CosmicPlugin by plugin(id = "org.cosmicide.plugins.diff") {
                 )
                 add(
                     PluginSettingSpec.Toggle(
-                        key = "compactMode",
+                        key = KEY_COMPACT_MODE,
                         title = "Compact diff view",
                         summary = "Use tighter vertical spacing between diff lines",
                         defaultValue = false
+                    )
+                )
+                add(
+                    PluginSettingSpec.Toggle(
+                        key = KEY_SOFT_WRAP,
+                        title = "Wrap long lines",
+                        summary = "Wrap long diff lines instead of scrolling horizontally",
+                        defaultValue = true
+                    )
+                )
+                add(
+                    PluginSettingSpec.IntSlider(
+                        key = KEY_FONT_SIZE,
+                        title = "Preview font size",
+                        summary = "Font size (sp) in the diff preview",
+                        defaultValue = 12,
+                        minValue = 9,
+                        maxValue = 20,
+                        step = 1,
+                        unitSuffix = " sp"
                     )
                 )
             }
@@ -108,24 +159,30 @@ class DiffPlugin : CosmicPlugin by plugin(id = "org.cosmicide.plugins.diff") {
             if (file == null || file.extension.lowercase() !in DIFF_EXTENSIONS) {
                 return@registerStatusBarItem flowOf(null)
             }
-            val text = runCatching { file.readText() }.getOrDefault("")
-            val summary = summarizeDiff(text)
-            flowOf(
-                StatusBarItem(
-                    id = "diff.summary",
-                    text = "+${summary.additions} -${summary.deletions} (${summary.files} files)",
-                    icon = "info",
-                    tooltip = "${summary.additions} additions, ${summary.deletions} deletions across ${summary.files} file(s)",
-                    alignment = StatusBarAlignment.END,
-                    priority = 135,
-                    tone = StatusBarTone.ACCENT
+            flow {
+                val summary = withContext(Dispatchers.IO) {
+                    val text = runCatching {
+                        if (file.length() <= 2 * 1024 * 1024) file.readText() else ""
+                    }.getOrDefault("")
+                    summarizeDiff(text)
+                }
+                emit(
+                    StatusBarItem(
+                        id = "diff.summary",
+                        text = "+${summary.additions} -${summary.deletions} (${summary.files} files)",
+                        icon = "info",
+                        tooltip = "${summary.additions} additions, ${summary.deletions} deletions across ${summary.files} file(s)",
+                        alignment = StatusBarAlignment.END,
+                        priority = 135,
+                        tone = StatusBarTone.ACCENT
+                    )
                 )
-            )
+            }
         }
         context.registerCommands(
             id = "org.cosmicide.plugins.diff.ideCommands",
             displayName = "Diff & Patch Commands",
-            description = "Check or apply unified .diff / .patch files with git apply"
+            description = "Check, apply, or reverse unified .diff / .patch files with git apply"
         ) {
             listOf(
                 IdeCommand(
@@ -148,11 +205,32 @@ class DiffPlugin : CosmicPlugin by plugin(id = "org.cosmicide.plugins.diff") {
                 ) { ctx ->
                     val project = ctx.project ?: return@IdeCommand
                     val file = ctx.activeFile ?: return@IdeCommand
-                    applyPatchWithConfirm(context, commands, project, file)
+                    applyPatchWithConfirm(context, commands, project, file, reverse = false)
+                },
+                IdeCommand(
+                    id = "org.cosmicide.plugins.diff.cmd.reversePatch",
+                    title = "Diff: Reverse Patch (git apply -R)",
+                    category = "Diff",
+                    description = "Revert the active .diff/.patch file from the project workspace",
+                    isEnabled = { ctx -> ctx.activeFile?.extension?.lowercase() in DIFF_EXTENSIONS && ctx.project != null }
+                ) { ctx ->
+                    val project = ctx.project ?: return@IdeCommand
+                    val file = ctx.activeFile ?: return@IdeCommand
+                    applyPatchWithConfirm(context, commands, project, file, reverse = true)
                 }
             )
         }
         context.logger.info("Diff syntax highlighting, folding, preview, and patch actions registered")
+    }
+
+    companion object {
+        const val KEY_VIEW_MODE = "viewMode"
+        const val KEY_SHOW_LINE_NUMBERS = "showLineNumbers"
+        const val KEY_COMPACT_MODE = "compactMode"
+        const val KEY_SOFT_WRAP = "softWrap"
+        const val KEY_FONT_SIZE = "fontSizeSp"
+        const val VIEW_UNIFIED = "unified"
+        const val VIEW_SIDE_BY_SIDE = "side-by-side"
     }
 }
 
@@ -163,9 +241,17 @@ private suspend fun checkPatch(
     patchFile: File
 ) {
     val ui = context.services.get(IdeServices.USER_INTERACTION)
-    val res = commands.execute(
-        CommandRequest("git", listOf("apply", "--check", patchFile.absolutePath), project.root)
-    )
+    val rootCanonical = project.root.canonicalFile
+    val patchCanonical = patchFile.canonicalFile
+    if (!patchCanonical.toPath().startsWith(rootCanonical.toPath())) {
+        ui?.notify("Patch file is outside the active project", NotificationSeverity.ERROR)
+        return
+    }
+    val res = withContext(Dispatchers.IO) {
+        commands.execute(
+            CommandRequest("git", listOf("apply", "--check", "--", patchCanonical.absolutePath), rootCanonical)
+        )
+    }
     ui?.notify(
         message = if (res.successful) "${patchFile.name} applies cleanly" else "Patch check failed: ${
             res.output.lineSequence().firstOrNull().orEmpty()
@@ -178,23 +264,35 @@ private suspend fun applyPatchWithConfirm(
     context: PluginContext,
     commands: CommandExecutionService,
     project: Project,
-    patchFile: File
+    patchFile: File,
+    reverse: Boolean
 ) {
     val ui = context.services.get(IdeServices.USER_INTERACTION)
+    val rootCanonical = project.root.canonicalFile
+    val patchCanonical = patchFile.canonicalFile
+    if (!patchCanonical.toPath().startsWith(rootCanonical.toPath())) {
+        ui?.notify("Patch file is outside the active project", NotificationSeverity.ERROR)
+        return
+    }
+    val verb = if (reverse) "Reverse" else "Apply"
     val confirmed = ui?.confirm(
-        title = "Apply Patch",
-        message = "Apply ${patchFile.name} to ${project.name} using git apply?",
-        confirmLabel = "Apply",
+        title = "$verb Patch",
+        message = "$verb ${patchFile.name} ${if (reverse) "from" else "to"} ${project.name} using git apply${if (reverse) " -R" else ""}?",
+        confirmLabel = verb,
         destructive = true
-    ) ?: true
+    ) ?: false
     if (!confirmed) return
-    val res = commands.execute(
-        CommandRequest("git", listOf("apply", patchFile.absolutePath), project.root)
-    )
-    ui?.notify(
-        message = if (res.successful) "Applied ${patchFile.name}" else "git apply failed: ${
-            res.output.lineSequence().firstOrNull().orEmpty()
-        }",
+    val args = if (reverse) {
+        listOf("apply", "-R", "--", patchCanonical.absolutePath)
+    } else {
+        listOf("apply", "--", patchCanonical.absolutePath)
+    }
+    val res = withContext(Dispatchers.IO) {
+        commands.execute(CommandRequest("git", args, rootCanonical))
+    }
+    ui.notify(
+        message = if (res.successful) "${if (reverse) "Reversed" else "Applied"} ${patchFile.name}"
+        else "git apply failed: ${res.output.lineSequence().firstOrNull().orEmpty()}",
         severity = if (res.successful) NotificationSeverity.SUCCESS else NotificationSeverity.ERROR
     )
 }
@@ -223,7 +321,15 @@ private class DiffEditorActionProvider(
                 description = "Apply ${file.name} with git apply",
                 placement = EditorActionPlacement.OVERFLOW
             ) { ctx ->
-                context.launch { applyPatchWithConfirm(context, commands, ctx.project, file) }
+                context.launch { applyPatchWithConfirm(context, commands, ctx.project, file, reverse = false) }
+            },
+            EditorAction(
+                id = "$id.reverse",
+                label = "Reverse Patch",
+                description = "Revert ${file.name} with git apply -R",
+                placement = EditorActionPlacement.OVERFLOW
+            ) { ctx ->
+                context.launch { applyPatchWithConfirm(context, commands, ctx.project, file, reverse = true) }
             }
         )
     }
@@ -238,44 +344,26 @@ private object DiffFoldingRangeProvider : FoldingRangeProvider {
         context.extension in DIFF_EXTENSIONS
 
     override suspend fun provideFoldingRanges(context: EditorDocumentContext): List<FoldRegion> {
-        val lines = context.text.lines()
         val regions = mutableListOf<FoldRegion>()
         var fileStart: Int? = null
         var hunkStart: Int? = null
-        lines.forEachIndexed { idx, line ->
+        var idx = 0
+        for (line in context.text.lineSequence()) {
             when {
                 line.startsWith("diff --git ") -> {
-                    hunkStart?.let {
-                        if (idx - 1 > it) regions += FoldRegion(
-                            it,
-                            idx - 1,
-                            "@@ ... @@"
-                        )
-                    }
+                    hunkStart?.let { if (idx - 1 > it) regions += FoldRegion(it, idx - 1, "@@ ... @@") }
                     hunkStart = null
-                    fileStart?.let {
-                        if (idx - 1 > it) regions += FoldRegion(
-                            it,
-                            idx - 1,
-                            "diff ..."
-                        )
-                    }
+                    fileStart?.let { if (idx - 1 > it) regions += FoldRegion(it, idx - 1, "diff ...") }
                     fileStart = idx
                 }
-
                 line.startsWith("@@") -> {
-                    hunkStart?.let {
-                        if (idx - 1 > it) regions += FoldRegion(
-                            it,
-                            idx - 1,
-                            "@@ ... @@"
-                        )
-                    }
+                    hunkStart?.let { if (idx - 1 > it) regions += FoldRegion(it, idx - 1, "@@ ... @@") }
                     hunkStart = idx
                 }
             }
+            idx++
         }
-        val last = lines.lastIndex
+        val last = idx - 1
         hunkStart?.let { if (last > it) regions += FoldRegion(it, last, "@@ ... @@") }
         fileStart?.let { if (last > it) regions += FoldRegion(it, last, "diff ...") }
         return regions.sorted()
@@ -303,49 +391,202 @@ private class DiffPreviewProvider(
 ) : CustomEditorTabProvider {
     override val id = "org.cosmicide.plugins.diff.preview"
     override val displayName = "Diff preview"
-    override val description = "Renders unified diffs in a GitHub-style layout"
+    override val description = "Renders unified and side-by-side diffs"
     override val priority = 360
     override val presentation = EditorPreviewPresentation.CODE_AND_PREVIEW
 
-    override fun supports(project: Project, file: File): Boolean {
-        return file.extension.lowercase() in DIFF_EXTENSIONS
-    }
+    override fun supports(project: Project, file: File): Boolean =
+        file.extension.lowercase() in DIFF_EXTENSIONS
 
     @Composable
     override fun Content(project: Project, file: File, textContent: String?) {
-        val showLineNumbers by remember {
-            context.settings.observeBoolean("showLineNumbers", true)
-        }.collectAsState(initial = context.settings.getBoolean("showLineNumbers", true))
-        val compactMode by remember {
-            context.settings.observeBoolean("compactMode", false)
-        }.collectAsState(initial = context.settings.getBoolean("compactMode", false))
-        val rows = remember(file.absolutePath, textContent) {
-            parseDiff(textContent.orEmpty())
+        val defaultViewMode = remember {
+            context.settings.getString(DiffPlugin.KEY_VIEW_MODE, DiffPlugin.VIEW_UNIFIED)
         }
-        DiffPreviewContent(rows, showLineNumbers, compactMode)
+        val viewModePref by remember {
+            context.settings.observeString(DiffPlugin.KEY_VIEW_MODE, DiffPlugin.VIEW_UNIFIED)
+        }.collectAsState(initial = defaultViewMode)
+        val showLineNumbers by remember {
+            context.settings.observeBoolean(DiffPlugin.KEY_SHOW_LINE_NUMBERS, true)
+        }.collectAsState(initial = true)
+        val compactMode by remember {
+            context.settings.observeBoolean(DiffPlugin.KEY_COMPACT_MODE, false)
+        }.collectAsState(initial = false)
+        val softWrap by remember {
+            context.settings.observeBoolean(DiffPlugin.KEY_SOFT_WRAP, true)
+        }.collectAsState(initial = true)
+        val fontSizeSp by remember {
+            context.settings.observeInt(DiffPlugin.KEY_FONT_SIZE, 12)
+        }.collectAsState(initial = 12)
+
+        var activeMode by remember(viewModePref) { mutableStateOf(viewModePref) }
+        var rows by remember(file.absolutePath) { mutableStateOf<List<DiffRow>>(emptyList()) }
+        var sideBySideRows by remember(file.absolutePath) { mutableStateOf<List<SideBySideRow>>(emptyList()) }
+
+        LaunchedEffect(file.absolutePath, textContent) {
+            val sourceText = textContent ?: withContext(Dispatchers.IO) {
+                runCatching { file.readText(Charsets.UTF_8) }.getOrDefault("")
+            }
+            val parsed = withContext(Dispatchers.Default) {
+                parseDiff(sourceText)
+            }
+            rows = parsed
+            sideBySideRows = withContext(Dispatchers.Default) {
+                buildSideBySideRows(parsed)
+            }
+        }
+
+        val summary = remember(rows) {
+            var files = 0
+            var adds = 0
+            var dels = 0
+            for (r in rows) {
+                when (r.kind) {
+                    DiffRowKind.FILE_HEADER -> if (r.text.startsWith("+++ ")) files++
+                    DiffRowKind.ADDITION -> adds++
+                    DiffRowKind.DELETION -> dels++
+                    else -> Unit
+                }
+            }
+            DiffSummary(files.coerceAtLeast(if (adds > 0 || dels > 0) 1 else 0), adds, dels)
+        }
+
+        DiffPreviewContent(
+            rows = rows,
+            sideBySideRows = sideBySideRows,
+            summary = summary,
+            sideBySide = activeMode == DiffPlugin.VIEW_SIDE_BY_SIDE,
+            showLineNumbers = showLineNumbers,
+            compactMode = compactMode,
+            softWrap = softWrap,
+            fontSizeSp = fontSizeSp,
+            onToggleMode = {
+                activeMode = if (activeMode == DiffPlugin.VIEW_SIDE_BY_SIDE) {
+                    DiffPlugin.VIEW_UNIFIED
+                } else {
+                    DiffPlugin.VIEW_SIDE_BY_SIDE
+                }
+            }
+        )
     }
 }
 
 @Composable
 private fun DiffPreviewContent(
     rows: List<DiffRow>,
+    sideBySideRows: List<SideBySideRow>,
+    summary: DiffSummary,
+    sideBySide: Boolean,
     showLineNumbers: Boolean,
-    compactMode: Boolean
+    compactMode: Boolean,
+    softWrap: Boolean,
+    fontSizeSp: Int,
+    onToggleMode: () -> Unit
 ) {
-    val scrollState = rememberScrollState()
+    val dark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
+    val palette = remember(dark) { DiffPalette.forTheme(dark) }
+
     Surface(
         modifier = Modifier.fillMaxSize(),
         color = MaterialTheme.colorScheme.surface
     ) {
-        SelectionContainer {
-            Column(
+        Column(modifier = Modifier.fillMaxSize()) {
+            Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "${summary.files} file(s)",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "+${summary.additions}",
+                            color = palette.addText,
+                            fontFamily = FontFamily.Monospace,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "-${summary.deletions}",
+                            color = palette.delText,
+                            fontFamily = FontFamily.Monospace,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilterChip(
+                            selected = !sideBySide,
+                            onClick = { if (sideBySide) onToggleMode() },
+                            label = { Text("Unified", style = MaterialTheme.typography.labelSmall) }
+                        )
+                        FilterChip(
+                            selected = sideBySide,
+                            onClick = { if (!sideBySide) onToggleMode() },
+                            label = { Text("Side-by-Side", style = MaterialTheme.typography.labelSmall) }
+                        )
+                    }
+                }
+            }
+            HorizontalDivider()
+
+            val horizontalModifier = if (softWrap) Modifier else Modifier.horizontalScroll(rememberScrollState())
+            LazyColumn(
                 modifier = Modifier
                     .fillMaxSize()
-                    .verticalScroll(scrollState)
-                    .padding(if (compactMode) 6.dp else 12.dp)
+                    .then(horizontalModifier),
+                contentPadding = PaddingValues(if (compactMode) 4.dp else 8.dp)
             ) {
-                rows.forEach { row -> DiffRowContent(row, showLineNumbers, compactMode) }
+                if (sideBySide) {
+                    items(sideBySideRows) { pair ->
+                        SideBySideRowContent(pair, showLineNumbers, compactMode, softWrap, fontSizeSp, palette)
+                    }
+                } else {
+                    items(rows) { row ->
+                        DiffRowContent(row, showLineNumbers, compactMode, softWrap, fontSizeSp, palette)
+                    }
+                }
             }
+        }
+    }
+}
+
+private data class DiffPalette(
+    val addText: Color,
+    val addBg: Color,
+    val delText: Color,
+    val delBg: Color,
+    val hunkText: Color,
+    val hunkBg: Color,
+    val headerBg: Color
+) {
+    companion object {
+        fun forTheme(dark: Boolean): DiffPalette = if (dark) {
+            DiffPalette(
+                addText = Color(0xFF7EE787),
+                addBg = Color(0xFF143821),
+                delText = Color(0xFFFFA198),
+                delBg = Color(0xFF421A1D),
+                hunkText = Color(0xFF79C0FF),
+                hunkBg = Color(0xFF1A2D45),
+                headerBg = Color(0xFF21262D)
+            )
+        } else {
+            DiffPalette(
+                addText = Color(0xFF116329),
+                addBg = Color(0xFFE6FFEC),
+                delText = Color(0xFF82071E),
+                delBg = Color(0xFFFFEBE9),
+                hunkText = Color(0xFF0550AE),
+                hunkBg = Color(0xFFDDF4FF),
+                headerBg = Color(0xFFF6F8FA)
+            )
         }
     }
 }
@@ -354,52 +595,157 @@ private fun DiffPreviewContent(
 private fun DiffRowContent(
     row: DiffRow,
     showLineNumbers: Boolean,
-    compactMode: Boolean
+    compactMode: Boolean,
+    softWrap: Boolean,
+    fontSizeSp: Int,
+    palette: DiffPalette
 ) {
     val textColor = when (row.kind) {
-        DiffRowKind.ADDITION -> Color(0xFF1A7F37)
-        DiffRowKind.DELETION -> Color(0xFFCF222E)
-        DiffRowKind.HUNK -> Color(0xFF0969DA)
+        DiffRowKind.ADDITION -> palette.addText
+        DiffRowKind.DELETION -> palette.delText
+        DiffRowKind.HUNK -> palette.hunkText
+        DiffRowKind.FILE_HEADER -> MaterialTheme.colorScheme.primary
         else -> MaterialTheme.colorScheme.onSurface
     }
     val backgroundColor = when (row.kind) {
-        DiffRowKind.ADDITION -> Color(0x221A7F37)
-        DiffRowKind.DELETION -> Color(0x22CF222E)
+        DiffRowKind.ADDITION -> palette.addBg
+        DiffRowKind.DELETION -> palette.delBg
+        DiffRowKind.HUNK -> palette.hunkBg
+        DiffRowKind.FILE_HEADER -> palette.headerBg
         else -> Color.Transparent
     }
     val verticalPad = if (compactMode) 1.dp else 3.dp
-    Surface(modifier = Modifier.fillMaxWidth(), color = backgroundColor) {
-        Row(modifier = Modifier.fillMaxWidth()) {
-            if (showLineNumbers) {
-                Text(
-                    text = row.oldLine?.toString().orEmpty(),
-                    modifier = Modifier
-                        .padding(horizontal = 4.dp, vertical = verticalPad)
-                        .weight(0.08f),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp
-                )
-                Text(
-                    text = row.newLine?.toString().orEmpty(),
-                    modifier = Modifier
-                        .padding(horizontal = 4.dp, vertical = verticalPad)
-                        .weight(0.08f),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp
-                )
-            }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(backgroundColor)
+            .padding(vertical = verticalPad)
+    ) {
+        if (showLineNumbers) {
             Text(
-                text = row.prefix + row.text,
-                modifier = Modifier
-                    .padding(horizontal = 8.dp, vertical = verticalPad)
-                    .weight(if (showLineNumbers) 0.84f else 1f),
-                color = textColor,
+                text = row.oldLine?.toString().orEmpty().padStart(4),
+                modifier = Modifier.width(38.dp).padding(end = 4.dp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
                 fontFamily = FontFamily.Monospace,
-                fontSize = if (compactMode) 12.sp else 13.sp
+                fontSize = (fontSizeSp - 1).coerceAtLeast(8).sp
+            )
+            Text(
+                text = row.newLine?.toString().orEmpty().padStart(4),
+                modifier = Modifier.width(38.dp).padding(end = 6.dp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontFamily = FontFamily.Monospace,
+                fontSize = (fontSizeSp - 1).coerceAtLeast(8).sp
             )
         }
+        Text(
+            text = row.prefix + row.text,
+            color = textColor,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = if (row.kind == DiffRowKind.FILE_HEADER) FontWeight.SemiBold else FontWeight.Normal,
+            fontSize = fontSizeSp.sp,
+            softWrap = softWrap,
+            overflow = if (softWrap) TextOverflow.Clip else TextOverflow.Visible,
+            modifier = Modifier.weight(1f).padding(horizontal = 4.dp)
+        )
+    }
+}
+
+@Composable
+private fun SideBySideRowContent(
+    pair: SideBySideRow,
+    showLineNumbers: Boolean,
+    compactMode: Boolean,
+    softWrap: Boolean,
+    fontSizeSp: Int,
+    palette: DiffPalette
+) {
+    val verticalPad = if (compactMode) 1.dp else 3.dp
+    if (pair.fullWidthBanner != null) {
+        val isHunk = pair.fullWidthBanner.kind == DiffRowKind.HUNK
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(if (isHunk) palette.hunkBg else palette.headerBg)
+                .padding(horizontal = 8.dp, vertical = verticalPad + 1.dp)
+        ) {
+            Text(
+                text = pair.fullWidthBanner.text,
+                color = if (isHunk) palette.hunkText else MaterialTheme.colorScheme.primary,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = fontSizeSp.sp
+            )
+        }
+        return
+    }
+    Row(modifier = Modifier.fillMaxWidth()) {
+        SideCell(
+            row = pair.left,
+            lineNum = pair.left?.oldLine,
+            showLineNumbers = showLineNumbers,
+            verticalPad = verticalPad,
+            softWrap = softWrap,
+            fontSizeSp = fontSizeSp,
+            palette = palette,
+            modifier = Modifier.weight(1f)
+        )
+        Spacer(Modifier.width(4.dp))
+        SideCell(
+            row = pair.right,
+            lineNum = pair.right?.newLine,
+            showLineNumbers = showLineNumbers,
+            verticalPad = verticalPad,
+            softWrap = softWrap,
+            fontSizeSp = fontSizeSp,
+            palette = palette,
+            modifier = Modifier.weight(1f)
+        )
+    }
+}
+
+@Composable
+private fun SideCell(
+    row: DiffRow?,
+    lineNum: Int?,
+    showLineNumbers: Boolean,
+    verticalPad: androidx.compose.ui.unit.Dp,
+    softWrap: Boolean,
+    fontSizeSp: Int,
+    palette: DiffPalette,
+    modifier: Modifier
+) {
+    val bg = when (row?.kind) {
+        DiffRowKind.DELETION -> palette.delBg
+        DiffRowKind.ADDITION -> palette.addBg
+        else -> Color.Transparent
+    }
+    val fg = when (row?.kind) {
+        DiffRowKind.DELETION -> palette.delText
+        DiffRowKind.ADDITION -> palette.addText
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    Row(
+        modifier = modifier
+            .background(bg)
+            .padding(vertical = verticalPad, horizontal = 4.dp)
+    ) {
+        if (showLineNumbers) {
+            Text(
+                text = lineNum?.toString().orEmpty().padStart(4),
+                modifier = Modifier.width(34.dp).padding(end = 4.dp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontFamily = FontFamily.Monospace,
+                fontSize = (fontSizeSp - 1).coerceAtLeast(8).sp
+            )
+        }
+        Text(
+            text = row?.let { it.prefix + it.text }.orEmpty(),
+            color = fg,
+            fontFamily = FontFamily.Monospace,
+            fontSize = fontSizeSp.sp,
+            softWrap = softWrap,
+            modifier = Modifier.weight(1f)
+        )
     }
 }
 
@@ -424,6 +770,7 @@ internal fun summarizeDiff(content: String): DiffSummary {
 }
 
 private enum class DiffRowKind {
+    FILE_HEADER,
     HEADER,
     HUNK,
     CONTEXT,
@@ -439,24 +786,65 @@ private data class DiffRow(
     val kind: DiffRowKind
 )
 
+private data class SideBySideRow(
+    val left: DiffRow? = null,
+    val right: DiffRow? = null,
+    val fullWidthBanner: DiffRow? = null
+)
+
+private fun buildSideBySideRows(rows: List<DiffRow>): List<SideBySideRow> {
+    val out = mutableListOf<SideBySideRow>()
+    val pendingDels = ArrayDeque<DiffRow>()
+    val pendingAdds = ArrayDeque<DiffRow>()
+
+    fun flushPending() {
+        while (pendingDels.isNotEmpty() || pendingAdds.isNotEmpty()) {
+            out += SideBySideRow(
+                left = pendingDels.removeFirstOrNull(),
+                right = pendingAdds.removeFirstOrNull()
+            )
+        }
+    }
+
+    for (row in rows) {
+        when (row.kind) {
+            DiffRowKind.DELETION -> pendingDels.addLast(row)
+            DiffRowKind.ADDITION -> pendingAdds.addLast(row)
+            DiffRowKind.CONTEXT -> {
+                flushPending()
+                out += SideBySideRow(left = row, right = row)
+            }
+            DiffRowKind.HUNK, DiffRowKind.FILE_HEADER, DiffRowKind.HEADER -> {
+                flushPending()
+                out += SideBySideRow(fullWidthBanner = row)
+            }
+        }
+    }
+    flushPending()
+    return out
+}
+
 private fun parseDiff(content: String): List<DiffRow> {
     var oldLine = 0
     var newLine = 0
     return content.lineSequence().map { line ->
         when {
             line.startsWith("@@") -> {
-                val match = Regex("""@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@""").find(line)
+                val match = HUNK_HEADER_REGEX.find(line)
                 if (match != null) {
-                    oldLine = match.groupValues[1].toInt()
-                    newLine = match.groupValues[2].toInt()
+                    oldLine = match.groupValues[1].toIntOrNull() ?: oldLine
+                    newLine = match.groupValues[2].toIntOrNull() ?: newLine
                 }
                 DiffRow(null, null, "", line, DiffRowKind.HUNK)
             }
 
-            line.startsWith("+") && !line.startsWith("+++") ->
+            line.startsWith("diff --git ") || line.startsWith("--- ") || line.startsWith("+++ ") ->
+                DiffRow(null, null, "", line, DiffRowKind.FILE_HEADER)
+
+            line.startsWith("+") ->
                 DiffRow(null, newLine++, "+", line.drop(1), DiffRowKind.ADDITION)
 
-            line.startsWith("-") && !line.startsWith("---") ->
+            line.startsWith("-") ->
                 DiffRow(oldLine++, null, "-", line.drop(1), DiffRowKind.DELETION)
 
             line.startsWith(" ") ->
@@ -467,5 +855,6 @@ private fun parseDiff(content: String): List<DiffRow> {
     }.toList()
 }
 
+private val HUNK_HEADER_REGEX = Regex("""@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@""")
 private val DIFF_EXTENSIONS = setOf("diff", "patch")
 private const val GRAMMAR_RESOURCE = "textmate/diff.tmLanguage.json"

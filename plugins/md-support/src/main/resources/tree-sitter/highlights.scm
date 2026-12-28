@@ -1,4 +1,10 @@
-; Headings
+;From nvim-treesitter/nvim-treesitter
+(atx_heading
+  (inline) @text.title)
+
+(setext_heading
+  (paragraph) @text.title)
+
 [
   (atx_h1_marker)
   (atx_h2_marker)
@@ -6,27 +12,36 @@
   (atx_h4_marker)
   (atx_h5_marker)
   (atx_h6_marker)
-] @keyword
+  (setext_h1_underline)
+  (setext_h2_underline)
+] @punctuation.special
 
-(heading_content) @function
-
-; Code blocks & inline code
-(fenced_code_block (info_string) @property)
-(fenced_code_block (code_fence_content) @string)
-(code_span) @string
-
-; Links
-(link_text) @function.call
-(link_destination) @string.special
-
-; Formatting & Quotes
 [
-  (block_quote_marker)
-  (list_marker_minus)
+  (link_title)
+  (indented_code_block)
+  (fenced_code_block)
+] @text.literal
+
+(fenced_code_block_delimiter) @punctuation.delimiter
+
+(code_fence_content) @none
+
+(link_destination) @text.uri
+
+(link_label) @text.reference
+
+[
   (list_marker_plus)
+  (list_marker_minus)
   (list_marker_star)
   (list_marker_dot)
-] @punctuation.delimiter
+  (list_marker_parenthesis)
+  (thematic_break)
+] @punctuation.special
 
-; Delimiters
-[ "[" "]" "(" ")" ] @punctuation.bracket
+[
+  (block_continuation)
+  (block_quote_marker)
+] @punctuation.special
+
+(backslash_escape) @string.escape
