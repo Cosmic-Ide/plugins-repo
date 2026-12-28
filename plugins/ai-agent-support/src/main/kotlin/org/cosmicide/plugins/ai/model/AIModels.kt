@@ -41,7 +41,7 @@ enum class AcpAgentPreset(
         "Antigravity",
         "agy",
         listOf("acp"),
-        "curl -fsSL https://antigravity.google/cli/install.sh | bash && echo '' && echo 'Starting Antigravity login...' && agy",
+        "export PATH=\"\$HOME/.local/bin:\$PATH\" && curl -fsSL https://antigravity.google/cli/install.sh | bash && echo '' && echo 'Starting Antigravity login...' && agy",
         "agy"
     ),
     CLAUDE_CODE(

@@ -711,7 +711,7 @@
         "detailedDescription": "## Visual Debugger (DAP)\n\nCore **Debug Adapter Protocol (DAP)** visual debugger engine and UI deeply integrated with the Cosmic IDE editor.\n\n### Modular Inter-Plugin Architecture\n\n- **Core Engine & UI (`dap-support`)**: Provides the DAP wire client (`Content-Length` JSON-RPC), editor gutter breakpoints, execution line highlighting, inline variable rendering, floating stepping toolbar, bottom **Debugger** tool window, watches, and interactive REPL.\n- **Plugin-to-Plugin DAP Contract (`org.cosmicide.dap.adapterProvider` & `PluginEvents`)**: Individual language plugins (`python-support`, `clangd-support`, `rust-support`, `zig-support`, `swift-support`, `java-support`, `dart-support`, `lua-support`, etc.) register their language-specific DAP debuggers directly with `dap-support` via the inter-plugin `ExtensionPoint(\"org.cosmicide.dap.adapterProvider\", Map::class.java)` and `PluginEvents` topic `\"dap.adapter.register\"` \u2014 with zero DAP provider classes in `:ide-api`.\n- **Custom & Remote Adapters (`.cosmic/launch.json`)**: Also supports custom stdio adapters and remote TCP socket DAP servers.",
         "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/dap-support",
         "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/dap-support-1.0.0.zip",
-        "sha256": "754c17f3433f4c23f06902708d8a18429da92ed6bf15aba4790da52867d46baf",
+        "sha256": "5723560dc10039a75a5aae8c3d72f3e8eb91212ee7c549a951154f4d727806c6",
         "capabilities": [
             "editor.debugger",
             "editor.events",
@@ -789,7 +789,7 @@
         "detailedDescription": "## Git Source Control\n\nComplete Git version control baked directly into Cosmic IDE's editor, tool window, status bar, and command palette.\n\n### Features\n\n- **Changes & Staging**: View staged, unstaged, untracked, and conflicted files with one-tap stage, unstage, discard, clean, and conflict resolution (`Ours` / `Theirs`)\n- **Commit Composer**: Write commit messages with Conventional Commit quick-prefix chips, `--amend`, `--signoff`, and Commit & Push\n- **Inline Diff Viewer**: Inspect unified diffs with syntax-colored additions, deletions, hunk headers, and editor gutter diff hunks\n- **Branches & Tags**: Create, checkout, rename, merge, rebase, and delete local/remote branches, plus lightweight and annotated tags\n- **History & Blame**: Searchable commit log with changed-files inspection, cherry-pick, revert, reset (`soft`/`mixed`/`hard`), and per-file Git Blame\n- **Stash & Remotes**: Save/apply/pop/drop stashes, manage remotes, configure Git identity, safe directories, PAT credentials, and `.gitignore` templates\n- **Clone & Commands**: Clone repositories from the home screen and run Git actions from the Command Palette\n\n### Setup\n\nRun **Install Git & OpenSSH** once if `git` is not already installed.",
         "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/git-support",
         "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/git-support-1.0.0.zip",
-        "sha256": "40d0047fcca1961a236b1c0d6fa4308f16677593e915f44b15d99eca314b4195",
+        "sha256": "57d224803cbac5b2c531ae1053366548638f13466b986a58760e0936c8fa9ca8",
         "capabilities": [
             "process.execute",
             "project.create",
@@ -815,7 +815,7 @@
         "detailedDescription": "## AI Coding Agent (BYOK & ACP)\n\nUse your own API keys or run external CLI coding agents directly inside Cosmic IDE with full access to your workspace, editor selection, LSP diagnostics, diff approval, and connected MCP servers.\n\n### Features\n\n- **BYOK Chat & Agent Mode**: Connect directly to OpenAI, Anthropic, Google Gemini, OpenRouter, Ollama, or any OpenAI-compatible endpoint with streaming responses and tool calling\n- **External CLI Agents via ACP**: Launch and stream Antigravity (`agy acp`), Claude Code, Gemini CLI, Codex, or OpenCode using the Agent Client Protocol (ACP), automatically wired to Cosmic IDE's built-in MCP server and your external MCP servers\n- **IDE & MCP Tools**: Read/search project files, inspect diagnostics and active selections, run commands with confirmation, propose edits with interactive diff approval, and invoke tools from any connected MCP server\n- **Editor Actions**: Right-click or select code to Explain, Fix Diagnostics, or Refactor with AI\n\n### Setup\n\nAdd your API key in **Settings > AI Coding Agent** or install a CLI agent via the plugin's setup actions.",
         "source": "https://github.com/Cosmic-Ide/plugins-repo/tree/main/plugins/ai-agent-support",
         "downloadUrl": "https://raw.githubusercontent.com/Cosmic-Ide/plugins-repo/main/artifacts/ai-agent-support-1.0.0.zip",
-        "sha256": "b388d42fb0e328b13a0841dafc58802e183c84b3e300524b71e5621420186f85",
+        "sha256": "e32e626a63591c38c8ba02fb2e06ee07a67006937498eb7f036127d2cc258113",
         "capabilities": [
             "mcp.client",
             "mcp.server",

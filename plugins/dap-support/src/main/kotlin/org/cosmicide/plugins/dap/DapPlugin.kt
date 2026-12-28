@@ -51,9 +51,9 @@ class DapPlugin : CosmicPlugin by plugin(
     setupActions = listOf(
         PluginSetupAction(
             id = "org.cosmicide.plugins.dap.installAdapters",
-            label = "Install Debug Adapters (GDB, LLDB, debugpy, Delve)",
-            command = "pacman -Sy --needed --noconfirm gdb lldb python-debugpy delve",
-            description = "Install common DAP debuggers for C/C++, Rust, Zig, Swift, Python, and Go."
+            label = "Install Debug Adapters (GDB, LLDB, debugpy)",
+            command = "pacman -Sy --needed --noconfirm gdb lldb python-debugpy",
+            description = "Install common DAP debuggers for C/C++, Rust, Zig, Swift, and Python."
         )
     )
 ) {

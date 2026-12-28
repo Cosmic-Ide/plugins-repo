@@ -42,7 +42,7 @@ class AIAgentPlugin : CosmicPlugin {
         PluginSetupAction(
             id = "ai.install.antigravity",
             label = "Install & Sign In: Antigravity",
-            command = "curl -fsSL https://antigravity.google/cli/install.sh | bash && echo '' && echo 'Starting Antigravity login...' && agy",
+            command = "export PATH=\"\$HOME/.local/bin:\$PATH\" && curl -fsSL https://antigravity.google/cli/install.sh | bash && echo '' && echo 'Starting Antigravity login...' && agy",
             description = "Install Google Antigravity CLI and sign in via browser OAuth"
         ),
         PluginSetupAction(

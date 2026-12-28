@@ -66,6 +66,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.launch
 import org.cosmicide.project.CommandResult
 import java.io.File
@@ -359,6 +360,8 @@ internal fun GitChangesTabContent(
     confirmDiscardFile?.let { file ->
         AlertDialog(
             onDismissRequest = { confirmDiscardFile = null },
+            modifier = Modifier.fillMaxWidth(0.8f),
+            properties = DialogProperties(usePlatformDefaultWidth = false),
             title = { Text(if (file.isUntracked) "Delete Untracked File?" else "Discard Changes?") },
             text = { Text("This will permanently revert '${file.path}'.") },
             confirmButton = {
@@ -760,6 +763,8 @@ internal fun GitBranchesTabContent(
         var checkout by remember { mutableStateOf(true) }
         AlertDialog(
             onDismissRequest = { showCreateBranch = false },
+            modifier = Modifier.fillMaxWidth(0.8f),
+            properties = DialogProperties(usePlatformDefaultWidth = false),
             title = { Text("Create Branch") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -798,6 +803,8 @@ internal fun GitBranchesTabContent(
         var msg by remember { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { showCreateTag = false },
+            modifier = Modifier.fillMaxWidth(0.8f),
+            properties = DialogProperties(usePlatformDefaultWidth = false),
             title = { Text("Create Tag") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -836,6 +843,8 @@ internal fun GitBranchesTabContent(
         var newName by remember(branch) { mutableStateOf(branch.name) }
         AlertDialog(
             onDismissRequest = { renameTarget = null },
+            modifier = Modifier.fillMaxWidth(0.8f),
+            properties = DialogProperties(usePlatformDefaultWidth = false),
             title = { Text("Rename Branch") },
             text = {
                 OutlinedTextField(
@@ -864,6 +873,8 @@ internal fun GitBranchesTabContent(
     deleteTarget?.let { branch ->
         AlertDialog(
             onDismissRequest = { deleteTarget = null },
+            modifier = Modifier.fillMaxWidth(0.8f),
+            properties = DialogProperties(usePlatformDefaultWidth = false),
             title = { Text("Delete Branch '${branch.name}'?") },
             text = { Text("Choose safe delete (-d) or force delete (-D).") },
             confirmButton = {
@@ -1052,6 +1063,8 @@ internal fun GitHistoryTabContent(
     selectedCommit?.let { commit ->
         AlertDialog(
             onDismissRequest = { selectedCommit = null },
+            modifier = Modifier.fillMaxWidth(0.8f),
+            properties = DialogProperties(usePlatformDefaultWidth = false),
             title = { Text("${commit.shortHash}: ${commit.message}", maxLines = 2) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1112,6 +1125,8 @@ internal fun GitHistoryTabContent(
     resetTarget?.let { commit ->
         AlertDialog(
             onDismissRequest = { resetTarget = null },
+            modifier = Modifier.fillMaxWidth(0.8f),
+            properties = DialogProperties(usePlatformDefaultWidth = false),
             title = { Text("Reset to ${commit.shortHash}") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1141,6 +1156,8 @@ internal fun GitHistoryTabContent(
     confirmHardReset?.let { commit ->
         AlertDialog(
             onDismissRequest = { confirmHardReset = null },
+            modifier = Modifier.fillMaxWidth(0.8f),
+            properties = DialogProperties(usePlatformDefaultWidth = false),
             title = { Text("Hard Reset to ${commit.shortHash}?") },
             text = { Text("This will permanently discard all uncommitted changes in the working tree and index.") },
             confirmButton = {
@@ -1291,6 +1308,8 @@ internal fun GitStashTabContent(
             if (confirmDrop) {
                 AlertDialog(
                     onDismissRequest = { confirmDrop = false },
+                    modifier = Modifier.fillMaxWidth(0.8f),
+                    properties = DialogProperties(usePlatformDefaultWidth = false),
                     title = { Text("Drop ${stash.ref}?") },
                     text = { Text("This stash entry will be permanently deleted.") },
                     confirmButton = {

@@ -180,20 +180,28 @@ internal fun GitScreenContent(
         val target = projectDir ?: return
         scope.launch {
             isBusy = true
+            var snackbarMessage: String? = null
             try {
                 val outcome = action(target)
                 outcome.onSuccess { out ->
-                    if (!successMessage.isNullOrBlank()) {
-                        snackbarHostState.showSnackbar(successMessage)
+                    snackbarMessage = if (!successMessage.isNullOrBlank()) {
+                        successMessage
                     } else if (out.isNotBlank()) {
-                        snackbarHostState.showSnackbar(out.lineSequence().first().take(120))
+                        out.lineSequence().first().take(120)
+                    } else {
+                        null
                     }
                 }.onFailure { err ->
-                    snackbarHostState.showSnackbar(err.message ?: "Git operation failed")
+                    snackbarMessage = err.message ?: "Git operation failed"
                 }
                 refreshAll(target)
             } finally {
                 isBusy = false
+            }
+            if (!snackbarMessage.isNullOrBlank()) {
+                scope.launch {
+                    snackbarHostState.showSnackbar(snackbarMessage)
+                }
             }
         }
     }

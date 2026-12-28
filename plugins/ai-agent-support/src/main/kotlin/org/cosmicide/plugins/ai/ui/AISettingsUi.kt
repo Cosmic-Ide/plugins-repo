@@ -74,6 +74,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.launch
 import org.cosmicide.plugins.ai.engine.LlmClients
 import org.cosmicide.plugins.ai.model.AcpAgentPreset
@@ -746,6 +747,8 @@ private fun ByokProfileDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier.fillMaxWidth(0.8f),
+        properties = DialogProperties(usePlatformDefaultWidth = false),
         title = { Text(if (initial == null) "Add BYOK Provider" else "Edit BYOK Provider") },
         text = {
             Column(
@@ -837,6 +840,8 @@ private fun AcpProfileDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier.fillMaxWidth(0.8f),
+        properties = DialogProperties(usePlatformDefaultWidth = false),
         title = { Text(if (initial == null) "Add ACP CLI Agent" else "Edit ACP CLI Agent") },
         text = {
             Column(
