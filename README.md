@@ -73,3 +73,7 @@ Package all plugins and refresh SHA-256 checksums in `plugins.json`:
 ```
 
 The installable ZIPs are written under `artifacts/` with updated `plugins.json` metadata. Each bundle contains `plugin.json` and a loadable `plugin.apk`.
+
+## License
+
+All official Cosmic IDE plugins in this repository are free and open source software licensed under the [GNU General Public License v3.0](LICENSE). Every official plugin in this index is free to use, study, modify, and redistribute with no paywalls or proprietary restrictions.
