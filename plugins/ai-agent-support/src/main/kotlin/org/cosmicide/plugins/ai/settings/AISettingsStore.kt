@@ -153,9 +153,10 @@ class AISettingsStore(
 
     fun saveSessions(projectRoot: File?, sessions: List<ChatSession>) {
         val file = sessionsFile(projectRoot) ?: return
-        runCatching {
+        try {
             file.parentFile?.mkdirs()
             file.writeText(json.encodeToString(ListSerializer(ChatSession.serializer()), sessions.takeLast(20)))
+        } catch (_: Throwable) {
         }
     }
 

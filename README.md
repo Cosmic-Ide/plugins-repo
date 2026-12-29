@@ -63,13 +63,13 @@ The plugin build compiles against the sibling Cosmic IDE checkout without packag
 classes into the plugin APK:
 
 ```sh
-./gradlew :plugins:rust-support:packageProdReleasePlugin
+./gradlew :plugins:rust-support:packageReleasePlugin
 ```
 
 Package all plugins and refresh SHA-256 checksums in `plugins.json`:
 
 ```sh
-./gradlew packageProdReleasePlugin
+./gradlew packageReleasePlugin
 ```
 
 The installable ZIPs are written under `artifacts/` with updated `plugins.json` metadata. Each bundle contains `plugin.json` and a loadable `plugin.apk`.

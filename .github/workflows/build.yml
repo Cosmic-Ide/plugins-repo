@@ -16,7 +16,7 @@ jobs:
           java-version: "17"
       - uses: gradle/actions/setup-gradle@v4
       - name: Build plugin bundles
-        run: ./gradlew packageProdReleasePlugin
+        run: ./gradlew packageReleasePlugin
       - name: Verify committed checksums are current
         run: git diff --exit-code -- plugins.json
       - name: Verify plugin bundles

@@ -479,7 +479,7 @@ fun AIAgentScreen(
     LaunchedEffect(currentSession.messages.size, streamingText.length) {
         val total = currentSession.messages.size + if (isRunning) 1 else 0
         if (total > 0) {
-            runCatching { listState.animateScrollToItem(total - 1) }
+            try { listState.animateScrollToItem(total - 1) } catch (_: Throwable) {}
         }
     }
 

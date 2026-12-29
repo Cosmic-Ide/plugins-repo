@@ -32,17 +32,6 @@ android {
         }
     }
 
-    flavorDimensions += "environment"
-    productFlavors {
-        create("dev") {
-            dimension = "environment"
-        }
-        create("prod") {
-            dimension = "environment"
-            isDefault = true
-        }
-    }
-
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -58,8 +47,7 @@ android {
 }
 
 dependencies {
-    compileOnly("org.invokevirtual.cosmicide:ide-api:3.0.1-SNAPSHOT")
-    compileOnly(files("../../../Cosmic-IDE/core/editor/build/outputs/aar/editor-debug.aar"))
+    compileOnly("org.invokevirtual.cosmicide:ide-api:3.0.2-SNAPSHOT")
     compileOnly(kotlin("stdlib"))
     compileOnly("androidx.activity:activity-compose:1.13.0")
     compileOnly("androidx.compose.material3:material3:1.5.0-beta02")
@@ -69,8 +57,7 @@ dependencies {
     compileOnly("org.jetbrains.kotlinx:kotlinx-serialization-json:1.12.0")
 
     testImplementation("junit:junit:4.13.2")
-    testImplementation("org.invokevirtual.cosmicide:ide-api:3.0.1-SNAPSHOT")
-    testImplementation(files("../../../Cosmic-IDE/core/editor/build/outputs/aar/editor-debug.aar"))
+    testImplementation("org.invokevirtual.cosmicide:ide-api:3.0.2-SNAPSHOT")
     testImplementation("io.ktor:ktor-client-core:3.6.1")
     testImplementation("io.ktor:ktor-client-mock:3.6.1")
     testImplementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.12.0")

@@ -501,10 +501,11 @@ private class JdtServerConnection(
         // so Eclipse JDT-LS starts clean without attempting corrupted snapshot recovery
         val resourcesDir = workspaceDir.resolve(".metadata/.plugins/org.eclipse.core.resources")
         if (resourcesDir.exists()) {
-            runCatching {
+            try {
                 resourcesDir.listFiles()?.filter { it.extension == "snap" }?.forEach { snapFile ->
                     snapFile.delete()
                 }
+            } catch (_: Throwable) {
             }
         }
 
@@ -569,9 +570,9 @@ private class JdtServerConnection(
     override fun close() {
         val p = process ?: return
         process = null
-        runCatching { p.outputStream.close() }
-        runCatching { p.inputStream.close() }
-        runCatching { p.errorStream.close() }
+        try { p.outputStream.close() } catch (_: Throwable) {}
+        try { p.inputStream.close() } catch (_: Throwable) {}
+        try { p.errorStream.close() } catch (_: Throwable) {}
         if (p.isAlive) {
             val exited =
                 runCatching { p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(
@@ -593,10 +594,11 @@ private class JdtServerConnection(
 
     private fun drainStderr(stderr: InputStream) {
         Thread {
-            runCatching {
+            try {
                 stderr.bufferedReader().useLines { lines ->
                     lines.forEach(logger::debug)
                 }
+            } catch (_: Throwable) {
             }
         }.apply {
             name = "JDTLS-Stderr"

@@ -30,16 +30,6 @@ android {
         }
     }
 
-    flavorDimensions += "environment"
-    productFlavors {
-        create("dev") {
-            dimension = "environment"
-        }
-        create("prod") {
-            dimension = "environment"
-            isDefault = true
-        }
-    }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -48,8 +38,7 @@ android {
 }
 
 dependencies {
-    compileOnly("org.invokevirtual.cosmicide:ide-api:3.0.1-SNAPSHOT")
-    compileOnly(files("../../../Cosmic-IDE/core/editor/build/outputs/aar/editor-debug.aar"))
+    compileOnly("org.invokevirtual.cosmicide:ide-api:3.0.2-SNAPSHOT")
     compileOnly(kotlin("stdlib"))
 }
 

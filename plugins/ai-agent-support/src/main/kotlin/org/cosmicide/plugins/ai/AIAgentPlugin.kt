@@ -116,14 +116,15 @@ class AIAgentPlugin : CosmicPlugin {
         context.registerDisposable(Disposable {
             acpClientRef?.close()
             acpClientRef = null
-            runCatching { llmClients.close() }
+            try { llmClients.close() } catch (_: Throwable) {}
         })
 
         fun openAiEditorTab(project: Project) {
             val tabFile = File(project.root, ".cosmic/AI Agent")
-            runCatching {
+            try {
                 tabFile.parentFile?.mkdirs()
                 if (!tabFile.exists()) tabFile.writeText("")
+            } catch (_: Throwable) {
             }
             workspace?.openFile(tabFile)
         }

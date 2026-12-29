@@ -226,7 +226,7 @@ class AcpClient(
 
     suspend fun cancelTurn() {
         val sid = activeSessionId ?: return
-        runCatching {
+        try {
             writeJson(
                 buildJsonObject {
                     put("jsonrpc", "2.0")
@@ -234,14 +234,15 @@ class AcpClient(
                     put("params", buildJsonObject { put("sessionId", sid) })
                 }
             )
+        } catch (_: Throwable) {
         }
     }
 
     fun close() {
         pending.values.forEach { it.cancel() }
         pending.clear()
-        runCatching { writer?.close() }
-        runCatching { process?.destroy() }
+        try { writer?.close() } catch (_: Throwable) {}
+        try { process?.destroy() } catch (_: Throwable) {}
         process = null
         writer = null
         activeSessionId = null

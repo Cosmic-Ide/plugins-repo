@@ -11,9 +11,9 @@ class CosmicPluginPackagingPlugin : Plugin<Project> {
         val pluginProjectName = project.name
         val manifest = project.layout.projectDirectory.file(PLUGIN_MANIFEST_PATH)
         val manifestText = project.providers.fileContents(manifest).asText
-        val apkDirectory = project.layout.buildDirectory.dir("outputs/apk/prod/release")
+        val apkDirectory = project.layout.buildDirectory.dir("outputs/apk/release")
         val nativeLibsDirectory = project.layout.buildDirectory.dir(
-            "intermediates/stripped_native_libs/prodRelease/stripProdReleaseDebugSymbols/out/lib"
+            "intermediates/stripped_native_libs/release/stripReleaseDebugSymbols/out/lib"
         )
         val artifactsDirectory =
             project.rootProject.layout.projectDirectory.dir("artifacts")
@@ -22,12 +22,12 @@ class CosmicPluginPackagingPlugin : Plugin<Project> {
         }
 
         project.tasks.register(
-            "packageProdReleasePlugin",
+            "packageReleasePlugin",
             Zip::class.java
         ) {
             group = "distribution"
             description = "Builds the installable Cosmic IDE plugin bundle."
-            dependsOn("assembleProdRelease")
+            dependsOn("assembleRelease")
 
             from(apkDirectory) {
                 include("*.apk")

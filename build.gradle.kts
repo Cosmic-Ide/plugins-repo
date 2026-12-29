@@ -44,11 +44,18 @@ private fun fileSha256(file: File): String {
     return digest.digest().joinToString("") { "%02x".format(it) }
 }
 
+tasks.register("packageReleasePlugins") {
+    group = "distribution"
+    description = "Packages release bundles for all plugins."
+    val pluginProjects = subprojects.filter { it.path.startsWith(":plugins:") }.sortedBy { it.name }
+    dependsOn(pluginProjects.map { "${it.path}:packageReleasePlugin" })
+}
+
 tasks.register("updatePluginsIndex") {
     group = "distribution"
     description = "Atomically updates plugins.json from all plugin manifests and built artifacts."
     val pluginProjects = subprojects.filter { it.path.startsWith(":plugins:") }.sortedBy { it.name }
-    dependsOn(pluginProjects.map { "${it.path}:packageProdReleasePlugin" })
+    dependsOn(pluginProjects.map { "${it.path}:packageReleasePlugin" })
     val indexFile = layout.projectDirectory.file("plugins.json").asFile
     val artifactsDir = layout.projectDirectory.dir("artifacts").asFile
     val manifestEntries = pluginProjects.map { it.name to it.file("src/main/plugin/plugin.json") }

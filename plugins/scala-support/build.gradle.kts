@@ -45,16 +45,6 @@ android {
         }
     }
 
-    flavorDimensions += "environment"
-    productFlavors {
-        create("dev") {
-            dimension = "environment"
-        }
-        create("prod") {
-            dimension = "environment"
-            isDefault = true
-        }
-    }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -63,9 +53,9 @@ android {
 }
 
 dependencies {
-    compileOnly("org.invokevirtual.cosmicide:ide-api:3.0.1-SNAPSHOT")
+    compileOnly("org.invokevirtual.cosmicide:ide-api:3.0.2-SNAPSHOT")
     compileOnly(kotlin("stdlib"))
-    testImplementation("org.invokevirtual.cosmicide:ide-api:3.0.1-SNAPSHOT")
+    testImplementation("org.invokevirtual.cosmicide:ide-api:3.0.2-SNAPSHOT")
     testImplementation(kotlin("stdlib"))
     testImplementation("junit:junit:4.13.2")
 }

@@ -11,7 +11,7 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.contentType
-import io.ktor.utils.io.readUTF8Line
+import io.ktor.utils.io.readLine
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -58,7 +58,7 @@ class LlmClients(
     private val json = Json { ignoreUnknownKeys = true }
 
     fun close() {
-        runCatching { httpClient.close() }
+        try { httpClient.close() } catch (_: Throwable) {}
     }
 
     suspend fun streamTurn(
@@ -175,7 +175,7 @@ class LlmClients(
         val toolAccumulators = linkedMapOf<Int, MutableOpenAIToolCall>()
         val channel = resp.bodyAsChannel()
         while (!channel.isClosedForRead) {
-            val line = channel.readUTF8Line() ?: break
+            val line = channel.readLine() ?: break
             if (!line.startsWith("data:")) continue
             val data = line.removePrefix("data:").trim()
             if (data == "[DONE]" || data.isEmpty()) continue
@@ -303,7 +303,7 @@ class LlmClients(
         val toolBlocks = linkedMapOf<Int, MutableOpenAIToolCall>()
         val channel = resp.bodyAsChannel()
         while (!channel.isClosedForRead) {
-            val line = channel.readUTF8Line() ?: break
+            val line = channel.readLine() ?: break
             if (!line.startsWith("data:")) continue
             val data = line.removePrefix("data:").trim()
             if (data.isEmpty()) continue
@@ -435,7 +435,7 @@ class LlmClients(
         val calls = mutableListOf<LlmToolCall>()
         val channel = resp.bodyAsChannel()
         while (!channel.isClosedForRead) {
-            val line = channel.readUTF8Line() ?: break
+            val line = channel.readLine() ?: break
             if (!line.startsWith("data:")) continue
             val data = line.removePrefix("data:").trim()
             if (data.isEmpty()) continue
