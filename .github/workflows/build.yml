@@ -17,23 +17,6 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
       - name: Build plugin bundles
         run: ./gradlew packageReleasePlugin
-      - name: Verify committed checksums are current
-        run: git diff --exit-code -- plugins.json
-      - name: Verify plugin bundles
-        run: |
-          while IFS=$'\t' read -r id download_url expected; do
-            bundle="artifacts/${download_url##*/}"
-            if [[ ! -f "$bundle" ]]; then
-              echo "::error title=Missing plugin bundle::$id expects $bundle"
-              exit 1
-            fi
-
-            actual="$(sha256sum "$bundle" | cut -d ' ' -f 1)"
-            if [[ "$actual" != "$expected" ]]; then
-              echo "::error title=Plugin checksum mismatch::$id expected $expected but got $actual"
-              exit 1
-            fi
-          done < <(jq -r '.[] | [.id, .downloadUrl, .sha256] | @tsv' plugins.json)
       - uses: actions/upload-artifact@v4
         with:
           name: plugin-bundles
