@@ -10,6 +10,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Verify committed plugin checksums
+        run: |
+          while IFS=$'\t' read -r id download_url expected; do
+            bundle="artifacts/${download_url##*/}"
+            if [[ ! -f "$bundle" ]]; then
+              echo "::error title=Missing plugin bundle::$id expects $bundle"
+              exit 1
+            fi
+
+            actual="$(sha256sum "$bundle" | cut -d ' ' -f 1)"
+            if [[ "$actual" != "$expected" ]]; then
+              echo "::error title=Plugin checksum mismatch::$id expected $expected but got $actual"
+              exit 1
+            fi
+          done < <(jq -r '.[] | [.id, .downloadUrl, .sha256] | @tsv' plugins.json)
       - uses: actions/setup-java@v4
         with:
           distribution: temurin

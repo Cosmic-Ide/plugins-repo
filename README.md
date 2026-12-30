@@ -69,10 +69,16 @@ classes into the plugin APK:
 Package all plugins and refresh SHA-256 checksums in `plugins.json`:
 
 ```sh
-./gradlew packageReleasePlugin
+./gradlew updatePluginsIndex
 ```
 
 The installable ZIPs are written under `artifacts/` with updated `plugins.json` metadata. Each bundle contains `plugin.json` and a loadable `plugin.apk`.
+
+To validate plugin manifests, `plugins.json` entries, and committed artifact checksums:
+
+```sh
+./gradlew verifyPluginManifests
+```
 
 ## License
 
